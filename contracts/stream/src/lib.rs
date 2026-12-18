@@ -138,7 +138,7 @@ use types::{
 use validate::{
     validate_cliff, validate_create_stream, validate_metadata, validate_rate,
     validate_split_beneficiaries, validate_top_up, validate_milestone_schedule,
-    validate_rate_schedule, validate_withdraw_to,
+    validate_rate_schedule, validate_stop_time_cap, validate_withdraw_to,
 };
 
 /// Maximum number of stream IDs returned by [`StreamContract::streams_expiring_before`].
@@ -2032,7 +2032,10 @@ impl StreamContract {
     /// - E015 if the stream does not exist
     /// - E017 if the stream is not Active
     /// - E018 if the caller is not the stream's employer
-    /// - E030 if a nonzero `new_stop_time` precedes `last_withdraw_time`
+    /// - E039 if a nonzero `new_stop_time` precedes `last_withdraw_time`
+    /// - E030 (`ERR_STOP_TIME_TOO_FAR`) if a nonzero `new_stop_time` is more than
+    ///   `MAX_STOP_TIME_OFFSET` (10 years) after the current ledger time; exactly
+    ///   at the cap is accepted (SC-111)
     pub fn update_stop_time(env: Env, employer: Address, stream_id: u64, new_stop_time: u64) {
         employer.require_auth();
 
@@ -2049,6 +2052,8 @@ impl StreamContract {
             "{}",
             ERR_INVALID_STOP_TIME
         );
+        // SC-111: cap how far the stop time can be pushed out (10 years from now).
+        validate_stop_time_cap(new_stop_time, env.ledger().timestamp());
 
         let old_stop_time = stream.stop_time;
         stream.stop_time = new_stop_time;
@@ -2071,7 +2076,9 @@ impl StreamContract {
     /// - E015 if any stream does not exist
     /// - E017 if any stream is not Active
     /// - E018 if any stream is not owned by `employer`
-    /// - E030 if a nonzero `new_stop_time` precedes `last_withdraw_time`
+    /// - E039 if a nonzero `new_stop_time` precedes `last_withdraw_time`
+    /// - E030 (`ERR_STOP_TIME_TOO_FAR`) if a nonzero `new_stop_time` is more than
+    ///   `MAX_STOP_TIME_OFFSET` (10 years) after the current ledger time (SC-111)
     pub fn update_stop_time_batch(env: Env, employer: Address, updates: Vec<(u64, u64)>) {
         employer.require_auth();
         assert!(!updates.is_empty(), "{}", ERR_EMPTY_PARAMS);
@@ -2095,6 +2102,8 @@ impl StreamContract {
                 "{}",
                 ERR_INVALID_STOP_TIME
             );
+            // SC-111: same 10-year cap as `update_stop_time`.
+            validate_stop_time_cap(new_stop_time, env.ledger().timestamp());
 
             let old_stop_time = stream.stop_time;
             stream.stop_time = new_stop_time;
