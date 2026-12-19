@@ -615,3 +615,108 @@ pub struct ProtocolFeeConfig {
 /// is capped at `MAX_METADATA_ENTRIES` entries with each key/value limited to
 /// `MAX_METADATA_KEY_LEN` / `MAX_METADATA_VALUE_LEN` bytes. See #467.
 pub type StreamMetadata = Map<Symbol, Symbol>;
+
+// ---------------------------------------------------------------------------
+// PROD-60: Cancel preview (issue #620)
+// ---------------------------------------------------------------------------
+
+/// Read-only preview of the amounts that would result from cancelling a stream.
+///
+/// Returned by [`StreamContract::preview_cancel`] so the employer's UI can
+/// display the exact refund and employee claimable before the employer submits
+/// the real `cancel_stream` transaction. No state is mutated.
+///
+/// The fields mirror the data emitted by the `stream_cancelled` event (SC-68):
+/// - `claimable_amount` — tokens the employee would receive
+/// - `refund_amount`    — tokens returned to the employer
+/// - `fee_refund`       — protocol-fee share refunded to the employer for the
+///                        unstreamed portion of the deposit (SC-68)
+/// - `total_deposit`    — net deposit currently held by the contract (for display)
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct CancelPreview {
+    /// Tokens currently claimable by the employee at the preview timestamp.
+    pub claimable_amount: i128,
+    /// Tokens that would be refunded to the employer (deposit − withdrawn − claimable).
+    pub refund_amount: i128,
+    /// Protocol-fee share refunded to the employer for the unstreamed portion.
+    pub fee_refund: i128,
+    /// Net deposit currently held in escrow for this stream.
+    pub total_deposit: i128,
+}
+
+// ---------------------------------------------------------------------------
+// PROD-61: Token-decimal amount formatting (issue #621)
+// ---------------------------------------------------------------------------
+
+/// Human-readable representation of a token amount formatted according to the
+/// token's registered decimal count (TOK-32).
+///
+/// Returned by [`StreamContract::format_token_amount`]. The contract reads the
+/// token's `decimals()` via SEP-41 and uses it to shift the integer `raw`
+/// amount into a string with the correct fractional part.
+///
+/// | Field       | Meaning                                                  |
+/// |-------------|----------------------------------------------------------|
+/// | `raw`       | The original integer amount (unchanged)                  |
+/// | `decimals`  | Decimal places read from the token metadata              |
+/// | `whole`     | Integer part of the formatted amount (before the period) |
+/// | `fractional`| Fractional part as a zero-padded string (e.g. "0070000") |
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct FormattedAmount {
+    /// Original integer amount in the token's smallest unit.
+    pub raw: i128,
+    /// Number of decimal places for this token (from token metadata).
+    pub decimals: u32,
+    /// Whole part of the amount (raw / 10^decimals).
+    pub whole: i128,
+    /// Fractional remainder as a zero-left-padded value (raw % 10^decimals).
+    pub fractional: i128,
+}
+
+// ---------------------------------------------------------------------------
+// PROD-62: Printable payslip generation (issue #622)
+// ---------------------------------------------------------------------------
+
+/// A single payslip record for one stream over a specified time period.
+///
+/// Returned by [`StreamContract::generate_payslip`]. The contract computes
+/// accrued tokens over `[period_start, period_end]` using the same per-second
+/// rate logic as `claimable_amount`. Access is restricted to the employer and
+/// the current receipt holder.
+///
+/// All amounts are in the token's smallest unit. Use [`FormattedAmount`]
+/// (via `format_token_amount`) for display-ready strings.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Payslip {
+    /// Stream identifier.
+    pub stream_id: u64,
+    /// Address of the employer (payer).
+    pub employer: Address,
+    /// Address of the receipt holder (payee).
+    pub employee: Address,
+    /// Token contract address.
+    pub token: Address,
+    /// Start of the period covered by this payslip (Unix seconds).
+    pub period_start: u64,
+    /// End of the period covered by this payslip (Unix seconds).
+    pub period_end: u64,
+    /// Tokens accrued during [period_start, period_end].
+    pub accrued: i128,
+    /// Cumulative total withdrawn from the stream as of `period_end`.
+    pub total_withdrawn: i128,
+    /// Rate per second active at `period_start`.
+    pub rate_per_second: i128,
+}
+
+// ---------------------------------------------------------------------------
+// PROD-63: One-time bonus (issue #623)
+// ---------------------------------------------------------------------------
+
+/// E045: pay_bonus amount must be positive.
+pub const ERR_BONUS_AMOUNT_ZERO: &str = "E045: bonus amount must be positive";
+
+/// E046: pay_bonus token must match the stream token.
+pub const ERR_BONUS_TOKEN_MISMATCH: &str = "E046: bonus token must match the stream token";
