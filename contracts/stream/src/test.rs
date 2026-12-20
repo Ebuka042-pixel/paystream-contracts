@@ -6262,6 +6262,116 @@ fn test_transfer_stream_linear_vest_indexes_consistent() {
         .is_empty());
 }
 
+// ---------------------------------------------------------------------------
+// TEST-40 (#555): snapshot tests for split-stream beneficiary distribution
+// math. Each test creates a split stream, withdraws, and asserts that the
+// per-beneficiary payouts reconcile exactly to the withdrawn amount.
+// ---------------------------------------------------------------------------
+
+/// Build a split stream with the given basis-point shares and withdraw `amount`
+/// worth of accrual, returning the per-beneficiary token balances.
+fn split_withdraw_balances(shares: &[u32], amount: i128) -> std::vec::Vec<i128> {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, employer, token_id, _admin) = setup(&env);
+    let token = token::Client::new(&env, &token_id);
+
+    let mut beneficiaries = Vec::new(&env);
+    let mut addrs = std::vec::Vec::new();
+    for (i, bp) in shares.iter().enumerate() {
+        let addr = Address::generate(&env);
+        beneficiaries.push_back(SplitBeneficiary {
+            address: addr.clone(),
+            basis_points: *bp,
+        });
+        addrs.push(addr);
+        let _ = i;
+    }
+
+    // rate = amount per second, so withdrawing after 1 second yields `amount`.
+    let id = client.create_split_stream(
+        &employer,
+        &token_id,
+        &amount,
+        &amount,
+        &0,
+        &beneficiaries,
+        &None,
+    );
+
+    env.ledger().with_mut(|l| l.timestamp += 1);
+    client.withdraw(&id);
+
+    let mut out = std::vec::Vec::new();
+    for addr in addrs.iter() {
+        out.push(token.balance(addr));
+    }
+    out
+}
+
+/// Assert the per-beneficiary payouts sum to the withdrawn amount and that
+/// each payout is the floor of `amount * bp / 10000` (remainder stays in the
+/// contract, never over-paid).
+fn assert_split_reconciles(shares: &[u32], amount: i128) {
+    let balances = split_withdraw_balances(shares, amount);
+    let mut total: i128 = 0;
+    for (i, bp) in shares.iter().enumerate() {
+        let expected = amount * (*bp as i128) / 10_000;
+        assert_eq!(balances[i], expected, "beneficiary {i} payout mismatch");
+        total += balances[i];
+    }
+    assert!(
+        total <= amount,
+        "payouts {total} must not exceed withdrawn {amount}"
+    );
+    // Rounding dust is bounded by the number of beneficiaries.
+    assert!(
+        amount - total < shares.len() as i128,
+        "rounding dust too large: {}",
+        amount - total
+    );
+}
+
+#[test]
+fn test_split_withdraw_two_beneficiaries_snapshot() {
+    // 50/50 split of an even amount reconciles exactly.
+    assert_split_reconciles(&[5_000, 5_000], 1_000_000);
+}
+
+#[test]
+fn test_split_withdraw_three_beneficiaries_snapshot() {
+    // 33.33/33.33/33.34 split.
+    assert_split_reconciles(&[3_333, 3_333, 3_334], 1_000_000);
+}
+
+#[test]
+fn test_split_withdraw_twenty_beneficiaries_snapshot() {
+    // 20 equal 5% shares.
+    let shares = [500u32; 20];
+    assert_split_reconciles(&shares, 1_000_000);
+}
+
+#[test]
+fn test_split_withdraw_odd_basis_points_rounding_snapshot() {
+    // Odd basis points that do not divide evenly: 1/9999 and 3333/3333/3334.
+    assert_split_reconciles(&[1, 9_999], 1);
+    assert_split_reconciles(&[3_333, 3_333, 3_334], 7);
+    assert_split_reconciles(&[1, 1, 1, 9_997], 3);
+}
+
+#[test]
+fn test_split_withdraw_rounding_dust_reconciles_snapshot() {
+    // 3-way split of 1 token: floors to 0/0/0, dust of 1 stays in contract.
+    let balances = split_withdraw_balances(&[3_333, 3_333, 3_334], 1);
+    assert_eq!(balances, std::vec![0, 0, 0]);
+    // 3-way split of 2 tokens: floors to 0/0/0, dust of 2.
+    let balances = split_withdraw_balances(&[3_333, 3_333, 3_334], 2);
+    assert_eq!(balances, std::vec![0, 0, 0]);
+    // 3-way split of 3 tokens: floors to 0/0/1, dust of 2.
+    let balances = split_withdraw_balances(&[3_333, 3_333, 3_334], 3);
+    assert_eq!(balances, std::vec![0, 0, 1]);
+}
+
 /// Transferring a split stream leaves the beneficiary employee indexes intact
 /// (they key on the beneficiary, not the employer).
 #[test]
