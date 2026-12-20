@@ -128,7 +128,10 @@ impl StreamSchedule {
         if duration <= 0 {
             return self.total;
         }
-        self.total * elapsed / duration
+        self.total
+            .checked_mul(elapsed)
+            .expect(crate::ERR_OVERFLOW)
+            / duration
     }
 }
 
