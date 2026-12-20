@@ -4313,6 +4313,41 @@ fn test_settle_stream_transitions_to_exhausted() {
         .any(|(_, topics, _)| topics == status_topics));
 }
 
+/// SC-73 regression: settling a fully-streamed stream at stop_time must credit
+/// `withdrawn` exactly once (== deposit), never double-count, and must not
+/// transfer more than the deposit to the recipient.
+#[test]
+fn test_settle_stream_no_double_count() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    client.set_min_deposit(&admin, &0, &100);
+
+    let now = env.ledger().timestamp();
+    let stop = now + 50;
+    // 500 tokens at 10/s over 50s → the whole deposit is streamed by stop_time.
+    let id = client.create_stream(&employer, &employee, &token_id, &500, &10, &stop, &None, &None);
+
+    // Settle exactly at stop_time: claimable == deposit == 500.
+    env.ledger().with_mut(|l| l.timestamp = stop);
+    client.settle_stream(&id);
+
+    let stream = client.get_stream(&id);
+    assert_eq!(stream.status, StreamStatus::Exhausted);
+    // SC-73: withdrawn must equal the deposit, not 2x the deposit.
+    assert_eq!(stream.withdrawn, 500);
+    assert_eq!(stream.withdrawn, stream.deposit);
+
+    // No extra transfer: recipient holds exactly the deposit, contract holds 0.
+    let token = paystream_token::TokenContractClient::new(&env, &token_id);
+    assert_eq!(token.balance(&employee), 500);
+    assert_eq!(token.balance(&client.address), 0);
+}
+
 /// settle_stream must panic if stop_time has not yet been reached.
 #[test]
 #[should_panic(expected = "stop_time not reached")]
