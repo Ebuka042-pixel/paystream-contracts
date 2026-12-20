@@ -110,6 +110,68 @@ pub struct Stream {
     pub immutable: bool,
 }
 
+/// Delivery channel for a notification alert (BE-12 / #608).
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyChannel {
+    /// In-app inbox delivery.
+    InApp,
+    /// Email delivery to the address stored in the preference.
+    Email,
+    /// Push delivery to the address stored in the preference.
+    Push,
+}
+
+/// Alert type a notification preference applies to (BE-12 / #608).
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyEventType {
+    /// Remaining stream balance fell below the configured threshold.
+    LowBalance,
+    /// Stream `stop_time` is approaching.
+    NearExpiry,
+}
+
+/// Per-recipient, per-event-type notification preference (BE-12 / #608).
+///
+/// Channels are independent: disabling one never affects the others. `email`
+/// and `push` require a non-empty destination; when absent the channel is
+/// treated as disabled by the notifier.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct NotificationPreference {
+    /// Recipient address the preference belongs to.
+    pub address: Address,
+    /// Event type this preference applies to.
+    pub event_type: NotifyEventType,
+    /// Whether in-app delivery is enabled.
+    pub in_app_enabled: bool,
+    /// Whether email delivery is enabled.
+    pub email_enabled: bool,
+    /// Email destination; required when `email_enabled` is true.
+    pub email_destination: Option<soroban_sdk::String>,
+    /// Whether push delivery is enabled.
+    pub push_enabled: bool,
+    /// Push destination; required when `push_enabled` is true.
+    pub push_destination: Option<soroban_sdk::String>,
+    /// Minimum seconds between two alerts for the same stream and event type.
+    pub throttle_seconds: u64,
+    /// Ledger timestamp of the last delivered alert, used for throttling.
+    pub last_notified_at: u64,
+}
+
+/// Per-stream notification opt-out record (BE-12 / #608).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct StreamNotifyOptOut {
+    /// Recipient that opted out.
+    pub address: Address,
+    /// Stream the opt-out applies to.
+    pub stream_id: u64,
+    /// Event type opted out of.
+    pub event_type: NotifyEventType,
+}
+
 /// Lightweight projection of a stream for indexers polling many streams.
 ///
 /// Contains only the fields needed to display status and balances, avoiding
