@@ -145,6 +145,34 @@ function normalizeType(raw: unknown): StreamType {
   return (match as StreamType) || "Payroll";
 }
 
+/**
+ * Thrown when polling exceeds the 60-second timeout (issue #632).
+ * Callers can inspect `txHash` to show a manual check link.
+ */
+export class PollTimeoutError extends Error {
+  constructor(
+    message: string,
+    public readonly txHash: string,
+  ) {
+    super(message);
+    this.name = "PollTimeoutError";
+  }
+}
+
+/**
+ * Thrown when the transaction lands but its status is FAILED (issue #632).
+ * Callers can inspect `txHash` to link the user to the explorer.
+ */
+export class TxFailedError extends Error {
+  constructor(
+    message: string,
+    public readonly txHash: string,
+  ) {
+    super(message);
+    this.name = "TxFailedError";
+  }
+}
+
 /** Read-only contract call, simulated with the connected account as source. */
 async function read(publicKey: string, method: string, ...args: xdr.ScVal[]) {
   const account = await server.getAccount(publicKey);
@@ -186,13 +214,28 @@ async function invoke(method: string, ...args: xdr.ScVal[]) {
   if (sent.status === "ERROR") {
     throw new Error(`Submission failed: ${JSON.stringify(sent.errorResult)}`);
   }
+
+  // Poll with a 60-second timeout. After that we throw a PollTimeoutError so
+  // callers can show a "still pending" state with the hash and a manual check
+  // link, rather than spinning forever (issue #632).
+  const POLL_INTERVAL_MS = 1000;
+  const POLL_TIMEOUT_MS = 60_000;
+  const deadline = Date.now() + POLL_TIMEOUT_MS;
+
   let res = await server.getTransaction(sent.hash);
   while (res.status === rpc.Api.GetTransactionStatus.NOT_FOUND) {
-    await new Promise((r) => setTimeout(r, 1000));
+    if (Date.now() >= deadline) {
+      const err = new PollTimeoutError(
+        `Transaction is still pending after ${POLL_TIMEOUT_MS / 1000}s`,
+        sent.hash,
+      );
+      throw err;
+    }
+    await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
     res = await server.getTransaction(sent.hash);
   }
   if (res.status !== rpc.Api.GetTransactionStatus.SUCCESS) {
-    throw new Error(`Transaction failed: ${sent.hash}`);
+    throw new TxFailedError(`Transaction failed`, sent.hash);
   }
   return res.returnValue ? scValToNative(res.returnValue) : undefined;
 }

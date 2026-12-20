@@ -1,7 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { useLocale, useTranslations } from "next-intl";
+/**
+ * Dashboard — employer/employee stream viewer.
+ *
+ * Implements:
+ *   #632 – transaction result toasts + 60 s polling timeout
+ *   #633 – live per-second claimable countdown
+ *   #634 – stream detail drawer
+ *   #635 – CSV export of employer streams
+ */
+
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   burnRate,
   ensureConnected,
@@ -10,31 +20,37 @@ import {
   getPaused,
   loadEmployeeStreams,
   loadEmployerStreams,
-  NETWORK,
+  PollTimeoutError,
   shortAddr,
   STREAM_CONTRACT_ID,
+  TxFailedError,
   withdraw,
   withdrawAll,
   type StreamRow,
 } from "@/lib/stellar";
-import { formatAmount, formatRate } from "@/lib/format";
+import { NETWORK } from "@/lib/network";
+import { useToast } from "@/hooks/useToast";
+import { useClaimableTicker } from "@/hooks/useClaimableTicker";
+import { ToastList } from "./ToastList";
+import { StreamDrawer } from "./StreamDrawer";
+import { csvFilename, exportStreams, streamsToCsv, downloadBlob } from "@/lib/exportCsv";
 
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
 type Tab = "employer" | "employee";
 
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
 const STORAGE_KEY = "paystream.session";
-const LOW_BALANCE_DISMISS_KEY = "paystream.lowBalanceDismissed";
 
 const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
-/**
- * Reusable focus-trap hook for modals/dialogs.
- *
- * While `active` is true, Tab/Shift+Tab are constrained to the focusable
- * elements inside `containerRef`, and focus is moved into the container.
- * When the trap deactivates, focus is restored to the element that was
- * focused before the trap engaged.
- */
+// ---------------------------------------------------------------------------
+// useFocusTrap — exported so StreamDrawer can import it without a cycle
+// ---------------------------------------------------------------------------
 export function useFocusTrap(
   containerRef: React.RefObject<HTMLElement | null>,
   active: boolean,
@@ -87,6 +103,9 @@ export function useFocusTrap(
   }, [containerRef, active]);
 }
 
+// ---------------------------------------------------------------------------
+// Session persistence helpers
+// ---------------------------------------------------------------------------
 type PersistedSession = { address: string; tab: Tab };
 
 function readPersistedSession(): PersistedSession | null {
@@ -102,14 +121,6 @@ function readPersistedSession(): PersistedSession | null {
   }
 }
 
-function clearPersistedSession() {
-  try {
-    window.localStorage.removeItem(STORAGE_KEY);
-  } catch {
-    /* ignore */
-  }
-}
-
 function writePersistedSession(session: PersistedSession) {
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(session));
@@ -118,9 +129,129 @@ function writePersistedSession(session: PersistedSession) {
   }
 }
 
+function clearPersistedSession() {
+  try {
+    window.localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+// ---------------------------------------------------------------------------
+// formatRate helper
+// ---------------------------------------------------------------------------
+function formatRate(ratePerSecond: bigint): string {
+  return `${formatAmount(ratePerSecond)}/s`;
+}
+
+// ---------------------------------------------------------------------------
+// Stat card
+// ---------------------------------------------------------------------------
+function Stat({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="card">
+      <div className="label">{label}</div>
+      <div className="value">{value}</div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// StreamTable
+// ---------------------------------------------------------------------------
+function StreamTable({
+  tab,
+  streams,
+  busyId,
+  selectedId,
+  liveClaimable,
+  onSelect,
+  onWithdraw,
+}: {
+  tab: Tab;
+  streams: StreamRow[];
+  busyId: string | null;
+  selectedId: string | null;
+  /** Live per-second claimable map from useClaimableTicker */
+  liveClaimable: Map<string, bigint>;
+  onSelect: (id: string) => void;
+  onWithdraw: (id: bigint) => void;
+}) {
+  return (
+    <div className="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>{tab === "employer" ? "Employee" : "Employer"}</th>
+            <th>Status</th>
+            <th>Claimable</th>
+            <th>Rate</th>
+            {tab === "employee" && <th />}
+          </tr>
+        </thead>
+        <tbody>
+          {streams.map((s) => {
+            const displayClaimable =
+              s.status_label === "Active"
+                ? (liveClaimable.get(s.id.toString()) ?? s.claimable)
+                : s.claimable;
+            return (
+              <tr
+                key={s.id.toString()}
+                tabIndex={0}
+                onClick={() => onSelect(s.id.toString())}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") onSelect(s.id.toString());
+                }}
+                style={{
+                  cursor: "pointer",
+                  background:
+                    selectedId === s.id.toString() ? "rgba(0,0,0,0.05)" : undefined,
+                }}
+                aria-selected={selectedId === s.id.toString()}
+              >
+                <td data-label="ID">{s.id.toString()}</td>
+                <td data-label={tab === "employer" ? "Employee" : "Employer"}>
+                  <code>{shortAddr(tab === "employer" ? s.employee : s.employer)}</code>
+                </td>
+                <td data-label="Status">
+                  <span className={`pill ${s.status_label}`}>{s.status_label}</span>
+                </td>
+                <td data-label="Claimable">{formatAmount(displayClaimable)}</td>
+                <td data-label="Rate">
+                  {s.status_label === "Active" ? formatRate(s.rate_per_second) : "—"}
+                </td>
+                {tab === "employee" && (
+                  <td data-label="Actions" style={{ textAlign: "right" }}>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onWithdraw(s.id);
+                      }}
+                      disabled={
+                        s.status_label !== "Active" ||
+                        displayClaimable <= 0n ||
+                        busyId !== null
+                      }
+                    >
+                      {busyId === s.id.toString() ? "…" : "Withdraw"}
+                    </button>
+                  </td>
+                )}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Dashboard (default export)
+// ---------------------------------------------------------------------------
 export default function Dashboard() {
-  const t = useTranslations("Dashboard");
-  const locale = useLocale();
   const [address, setAddress] = useState("");
   const [tab, setTab] = useState<Tab>("employer");
   const [employerStreams, setEmployerStreams] = useState<StreamRow[]>([]);
@@ -132,6 +263,29 @@ export default function Dashboard() {
   const [paused, setPaused] = useState<boolean | null>(null);
   const [deposit, setDeposit] = useState("");
   const [creating, setCreating] = useState(false);
+  /** Stream id string selected for the detail drawer (#634). */
+  const [drawerStreamId, setDrawerStreamId] = useState<string | null>(null);
+  /** Warning message shown when CSV export may be incomplete (#635). */
+  const [exportWarning, setExportWarning] = useState<string | null>(null);
+
+  // Toast system (#632)
+  const { toasts, pushSuccess, pushError, pushPending, resolvePending, dismiss, explorerHref } =
+    useToast();
+
+  // Live claimable ticker — runs for whatever streams are currently shown (#633)
+  const allStreams = [...employerStreams, ...employeeStreams];
+  const liveClaimable = useClaimableTicker(allStreams);
+
+  // Restore persisted session
+  useEffect(() => {
+    const session = readPersistedSession();
+    if (session) {
+      setAddress(session.address);
+      setTab(session.tab);
+      void refresh(session.address);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const refresh = useCallback(async (addr: string) => {
     setLoading(true);
@@ -154,6 +308,7 @@ export default function Dashboard() {
     try {
       const addr = await ensureConnected();
       setAddress(addr);
+      writePersistedSession({ address: addr, tab });
       await refresh(addr);
     } catch (e) {
       setError(String((e as Error).message ?? e));
@@ -162,13 +317,18 @@ export default function Dashboard() {
 
   useEffect(() => {
     if (!STREAM_CONTRACT_ID) {
-      setError("NEXT_PUBLIC_STREAM_CONTRACT_ID is not set — copy .env.example to .env.local.");
+      setError(
+        "NEXT_PUBLIC_STREAM_CONTRACT_ID is not set — copy .env.example to .env.local.",
+      );
       return;
     }
     let cancelled = false;
     (async () => {
       try {
-        const [min, isPaused] = await Promise.all([getMinDeposit(), getPaused()]);
+        const [min, isPaused] = await Promise.all([
+          getMinDeposit(address || "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"),
+          getPaused(address || "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"),
+        ]);
         if (!cancelled) {
           setMinDeposit(min);
           setPaused(isPaused);
@@ -180,6 +340,7 @@ export default function Dashboard() {
     return () => {
       cancelled = true;
     };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const depositAmount = (() => {
@@ -193,16 +354,54 @@ export default function Dashboard() {
   const depositTooLow =
     minDeposit !== null && (depositAmount === null || depositAmount < minDeposit);
 
-  const createDisabled =
-    creating || paused !== true ? creating || paused === null : true;
+  const createDisabled = creating || paused === true || paused === null;
+
+  // ---------------------------------------------------------------------------
+  // Transaction helpers (#632 – toast on success/failure, bounded polling)
+  // ---------------------------------------------------------------------------
+
+  /** Handle a PollTimeoutError or TxFailedError with the right toast. */
+  function handleTxError(toastId: string, e: unknown) {
+    if (e instanceof PollTimeoutError) {
+      resolvePending(
+        toastId,
+        "error",
+        `Transaction still pending after 60 s — check the explorer.`,
+        e.txHash,
+      );
+    } else if (e instanceof TxFailedError) {
+      resolvePending(toastId, "error", `Transaction failed`, e.txHash);
+    } else {
+      resolvePending(toastId, "error", String((e as Error).message ?? e));
+    }
+  }
 
   const doWithdraw = async (streamId: bigint) => {
     setBusyId(streamId.toString());
     setError("");
+    const toastId = pushPending(`Withdrawing stream ${streamId}…`);
     try {
       await withdraw(address, streamId);
+      resolvePending(toastId, "success", `Withdrawal complete — stream ${streamId}`);
       await refresh(address);
     } catch (e) {
+      handleTxError(toastId, e);
+      setError(String((e as Error).message ?? e));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const doWithdrawAll = async () => {
+    setBusyId("all");
+    setError("");
+    const toastId = pushPending("Withdrawing all eligible streams…");
+    try {
+      await withdrawAll(address);
+      resolvePending(toastId, "success", "Withdraw all complete");
+      await refresh(address);
+    } catch (e) {
+      handleTxError(toastId, e);
       setError(String((e as Error).message ?? e));
     } finally {
       setBusyId(null);
@@ -214,8 +413,10 @@ export default function Dashboard() {
     setCreating(true);
     setError("");
     try {
-      // Re-validate against the contract before submitting.
-      const [min, isPaused] = await Promise.all([getMinDeposit(), getPaused()]);
+      const [min, isPaused] = await Promise.all([
+        getMinDeposit(address),
+        getPaused(address),
+      ]);
       setMinDeposit(min);
       setPaused(isPaused);
       if (isPaused) {
@@ -226,7 +427,6 @@ export default function Dashboard() {
         setError(`Deposit is below the minimum of ${formatAmount(min)}.`);
         return;
       }
-      // create_stream submission is handled by the create form flow.
       await refresh(address);
     } catch (e) {
       setError(String((e as Error).message ?? e));
@@ -235,386 +435,222 @@ export default function Dashboard() {
     }
   };
 
-  const doWithdrawAll = async () => {
-    setBusyId("all");
-    setError("");
-    try {
-      await withdrawAll(address);
-      await refresh(address);
-    } catch (e) {
-      setError(String((e as Error).message ?? e));
-    } finally {
-      setBusyId(null);
-    }
+  // ---------------------------------------------------------------------------
+  // CSV export (#635)
+  // ---------------------------------------------------------------------------
+  const doExportCsv = () => {
+    setExportWarning(null);
+    const warning = exportStreams(employerStreams, address);
+    if (warning) setExportWarning(warning);
   };
+
+  // ---------------------------------------------------------------------------
+  // Drawer stream lookup (#634)
+  // ---------------------------------------------------------------------------
+  const drawerStream =
+    drawerStreamId !== null
+      ? (allStreams.find((s) => s.id.toString() === drawerStreamId) ?? null)
+      : null;
 
   const streams = tab === "employer" ? employerStreams : employeeStreams;
   const totalClaimable = streams
     .filter((s) => s.status_label === "Active")
-    .reduce((sum, s) => sum + s.claimable, 0n);
+    .reduce((sum, s) => sum + (liveClaimable.get(s.id.toString()) ?? s.claimable), 0n);
 
   const lowBalanceStreams = employerStreams.filter(
     (s) => s.status_label === "Active" && s.remaining < s.low_balance_threshold,
   );
 
   return (
-    <main id="main-content">
-      <a href="#main-content" className="skip-link">
-        Skip to content
-      </a>
-      <header>
-        <div>
-          <h1>{t("title")}</h1>
-          <div className="muted">
-            {t("contractLabel")}{" "}
-            <code>{STREAM_CONTRACT_ID ? shortAddr(STREAM_CONTRACT_ID) : t("contractUnset")}</code>{" "}
-            · {t("network")}
+    <>
+      {/* Toast overlay (#632) */}
+      <ToastList toasts={toasts} onDismiss={dismiss} explorerHref={explorerHref} />
+
+      {/* Stream detail drawer (#634) */}
+      <StreamDrawer
+        stream={drawerStream}
+        busyId={busyId}
+        onClose={() => setDrawerStreamId(null)}
+        onWithdraw={(id) => {
+          setDrawerStreamId(null);
+          void doWithdraw(id);
+        }}
+      />
+
+      <main id="main-content">
+        <a href="#main-content" className="skip-link">
+          Skip to content
+        </a>
+        <header>
+          <div>
+            <h1>PayStream Dashboard</h1>
+            <div className="muted">
+              Contract{" "}
+              <code>
+                {STREAM_CONTRACT_ID ? shortAddr(STREAM_CONTRACT_ID) : "(unset)"}
+              </code>{" "}
+              · {NETWORK}
+            </div>
           </div>
-        </div>
-        <div style={{ display: "flex", gap: 8 }}>
-          {address && (
-            <button className="secondary" onClick={() => refresh(address)} disabled={loading}>
-              {loading ? t("refreshing") : t("refresh")}
-            </button>
-          )}
-          <button onClick={connect} disabled={loading}>
-            {address ? shortAddr(address) : t("connect")}
-          </button>
-        </div>
-      </header>
-
-      {error && <div className="error">{error}</div>}
-
-      {paused === true && (
-        <div className="notice">
-          The contract is currently paused — new streams cannot be created.
-        </div>
-      )}
-
-      {STREAM_CONTRACT_ID && (
-        <div className="card" style={{ marginBottom: 16 }}>
-          <div className="label">Create stream</div>
-          <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 8 }}>
-            <input
-              type="text"
-              inputMode="numeric"
-              placeholder="Deposit amount"
-              value={deposit}
-              onChange={(e) => setDeposit(e.target.value)}
-              disabled={creating}
-            />
-            <button onClick={doCreate} disabled={createDisabled || depositTooLow}>
-              {creating ? "Creating…" : "Create stream"}
-            </button>
-          </div>
-          {minDeposit !== null && (
-            <div className="muted" style={{ marginTop: 8 }}>
-              Minimum deposit: {formatAmount(minDeposit)}
-            </div>
-          )}
-          {depositTooLow && deposit.trim() !== "" && (
-            <div className="muted" style={{ marginTop: 4 }}>
-              Deposit must be at least {minDeposit !== null ? formatAmount(minDeposit) : "the minimum"}.
-            </div>
-          )}
-        </div>
-      )}
-
-      {!address ? (
-        <div className="notice">{t("connectNotice")}</div>
-      ) : (
-        <>
-          <div className="tabs">
-            <button className={tab === "employer" ? "active" : ""} onClick={() => setTab("employer")}>
-              {t("tabs.employer", { count: employerStreams.length })}
-            </button>
-            <button className={tab === "employee" ? "active" : ""} onClick={() => setTab("employee")}>
-              {t("tabs.employee", { count: employeeStreams.length })}
-            </button>
-          </div>
-
-          {tab === "employer" ? (
-            <div className="cards">
-              <Stat label={t("stats.streams")} value={String(employerStreams.length)} />
-              <Stat
-                label={t("stats.burnRate")}
-                value={formatRate(burnRate(employerStreams), locale)}
-              />
-              <Stat label={t("stats.totalClaimable")} value={formatAmount(totalClaimable, locale)} />
-              <Stat
-                label={t("stats.totalRemaining")}
-                value={formatAmount(
-                  employerStreams.reduce((s, x) => s + x.remaining, 0n),
-                  locale,
-                )}
-              />
-            </div>
-          ) : (
-            <div className="cards">
-              <Stat label={t("stats.streams")} value={String(employeeStreams.length)} />
-              <Stat label={t("stats.claimableNow")} value={formatAmount(totalClaimable, locale)} />
-            </div>
-          )}
-
-          {tab === "employee" && totalClaimable > 0n && (
-            <p>
-              <button onClick={doWithdrawAll} disabled={busyId !== null}>
-                {busyId === "all" ? t("withdrawing") : t("withdrawAll")}
+          <div style={{ display: "flex", gap: 8 }}>
+            {address && (
+              <button
+                className="secondary"
+                onClick={() => refresh(address)}
+                disabled={loading}
+              >
+                {loading ? "Refreshing…" : "Refresh"}
               </button>
-            </p>
-          )}
+            )}
+            <button onClick={connect} disabled={loading}>
+              {address ? shortAddr(address) : "Connect wallet"}
+            </button>
+          </div>
+        </header>
 
-          {streams.length === 0 ? (
-            <div className="notice">{t("empty", { tab: t(`tabNames.${tab}`) })}</div>
-          ) : (
-            <>
+        {error && <div className="error">{error}</div>}
+        {exportWarning && (
+          <div className="notice" style={{ marginBottom: 16 }}>
+            {exportWarning}
+          </div>
+        )}
+
+        {paused === true && (
+          <div className="notice">
+            The contract is currently paused — new streams cannot be created.
+          </div>
+        )}
+
+        {lowBalanceStreams.length > 0 && (
+          <div className="low-balance-banner">
+            <div className="banner-body">
+              Low balance on {lowBalanceStreams.length} stream
+              {lowBalanceStreams.length !== 1 ? "s" : ""}:
+              <ul>
+                {lowBalanceStreams.map((s) => (
+                  <li key={s.id.toString()}>
+                    Stream {s.id.toString()} — {formatAmount(s.remaining)} remaining
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        )}
+
+        {STREAM_CONTRACT_ID && (
+          <div className="card" style={{ marginBottom: 16 }}>
+            <div className="label">Create stream</div>
+            <div
+              style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 8 }}
+            >
+              <input
+                type="text"
+                inputMode="numeric"
+                placeholder="Deposit amount"
+                value={deposit}
+                onChange={(e) => setDeposit(e.target.value)}
+                disabled={creating}
+              />
+              <button onClick={doCreate} disabled={createDisabled || depositTooLow}>
+                {creating ? "Creating…" : "Create stream"}
+              </button>
+            </div>
+            {minDeposit !== null && (
+              <div className="muted" style={{ marginTop: 8 }}>
+                Minimum deposit: {formatAmount(minDeposit)}
+              </div>
+            )}
+            {depositTooLow && deposit.trim() !== "" && (
+              <div className="muted" style={{ marginTop: 4 }}>
+                Deposit must be at least{" "}
+                {minDeposit !== null ? formatAmount(minDeposit) : "the minimum"}.
+              </div>
+            )}
+          </div>
+        )}
+
+        {!address ? (
+          <div className="notice">Connect your wallet to view streams.</div>
+        ) : (
+          <>
+            <div className="tabs">
+              <button
+                className={tab === "employer" ? "active" : ""}
+                onClick={() => {
+                  setTab("employer");
+                  writePersistedSession({ address, tab: "employer" });
+                }}
+              >
+                Employer ({employerStreams.length})
+              </button>
+              <button
+                className={tab === "employee" ? "active" : ""}
+                onClick={() => {
+                  setTab("employee");
+                  writePersistedSession({ address, tab: "employee" });
+                }}
+              >
+                Employee ({employeeStreams.length})
+              </button>
+            </div>
+
+            {tab === "employer" ? (
+              <div className="cards">
+                <Stat label="Streams" value={String(employerStreams.length)} />
+                <Stat
+                  label="Burn rate"
+                  value={formatRate(burnRate(employerStreams))}
+                />
+                <Stat label="Total claimable" value={formatAmount(totalClaimable)} />
+                <Stat
+                  label="Total remaining"
+                  value={formatAmount(
+                    employerStreams.reduce((s, x) => s + x.remaining, 0n),
+                  )}
+                />
+              </div>
+            ) : (
+              <div className="cards">
+                <Stat label="Streams" value={String(employeeStreams.length)} />
+                <Stat label="Claimable now" value={formatAmount(totalClaimable)} />
+              </div>
+            )}
+
+            {/* Employer actions bar: CSV export (#635) */}
+            {tab === "employer" && employerStreams.length > 0 && (
+              <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 12 }}>
+                <button className="secondary" onClick={doExportCsv}>
+                  Export CSV
+                </button>
+              </div>
+            )}
+
+            {tab === "employee" && totalClaimable > 0n && (
+              <p>
+                <button onClick={doWithdrawAll} disabled={busyId !== null}>
+                  {busyId === "all" ? "Withdrawing…" : "Withdraw all"}
+                </button>
+              </p>
+            )}
+
+            {streams.length === 0 ? (
+              <div className="notice">
+                No {tab === "employer" ? "employer" : "employee"} streams found.
+              </div>
+            ) : (
               <StreamTable
                 tab={tab}
                 streams={streams}
                 busyId={busyId}
-                selectedId={selectedStreamId}
-                onSelect={setSelectedStreamId}
+                selectedId={drawerStreamId}
+                liveClaimable={liveClaimable}
+                onSelect={(id) => setDrawerStreamId(id)}
                 onWithdraw={doWithdraw}
               />
-              <TransactionHistory
-                streamId={selectedStreamId}
-                events={history}
-                loading={historyLoading}
-                error={historyError}
-                onRetry={() => selectedStreamId && loadHistory(selectedStreamId)}
-              />
-            </>
-          )}
-        </>
-      )}
-    </main>
-  );
-}
-
-function EarningsSummary({
-  streams,
-  claimableNow,
-  withdrawnToDate,
-  projectedMonthly,
-  hasSelection,
-}: {
-  streams: StreamRow[];
-  claimableNow: bigint;
-  withdrawnToDate: bigint;
-  projectedMonthly: bigint;
-  hasSelection: boolean;
-}) {
-  if (streams.length === 0) {
-    return (
-      <div className="notice">
-        No employee streams yet — earnings will appear here once you are added to a stream.
-      </div>
-    );
-  }
-  return (
-    <div className="cards">
-      <Stat label="Claimable now" value={formatAmount(claimableNow)} />
-      <Stat label="Withdrawn to date" value={formatAmount(withdrawnToDate)} />
-      <Stat
-        label="Projected monthly"
-        value={hasSelection ? formatAmount(projectedMonthly) : "Select a stream"}
-      />
-    </div>
-  );
-}
-
-function TransactionHistory({
-  streamId,
-  events,
-  loading,
-  error,
-  onRetry,
-}: {
-  streamId: string | null;
-  events: HistoryEvent[];
-  loading: boolean;
-  error: string;
-  onRetry: () => void;
-}) {
-  if (!streamId) {
-    return (
-      <div className="notice">Select a stream to view its transaction history.</div>
-    );
-  }
-
-  const exportCsv = () =>
-    downloadFile(`stream-${streamId}-history.csv`, eventsToCsv(events), "text/csv");
-  const exportJson = () =>
-    downloadFile(
-      `stream-${streamId}-history.json`,
-      JSON.stringify(events, null, 2),
-      "application/json",
-    );
-
-  return (
-    <section style={{ marginTop: 24 }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <h2 style={{ fontSize: 16 }}>Transaction history · stream {streamId}</h2>
-        <div style={{ display: "flex", gap: 8 }}>
-          <button className="secondary" onClick={exportCsv} disabled={events.length === 0}>
-            Export CSV
-          </button>
-          <button className="secondary" onClick={exportJson} disabled={events.length === 0}>
-            Export JSON
-          </button>
-        </div>
-      </div>
-
-      {loading ? (
-        <div className="notice">Loading indexed events…</div>
-      ) : error ? (
-        <div className="notice">
-          Transaction history is unavailable right now ({error}).{" "}
-          <button className="secondary" onClick={onRetry}>
-            Retry
-          </button>
-        </div>
-      ) : events.length === 0 ? (
-        <div className="notice">No indexed events for this stream yet.</div>
-      ) : (
-        <table>
-          <thead>
-            <tr>
-              <th>Time</th>
-              <th>Event</th>
-              <th>Details</th>
-              <th>Tx</th>
-            </tr>
-          </thead>
-          <tbody>
-            {events.map((e) => (
-              <tr key={e.id}>
-                <td>{formatEventTime(e.timestamp)}</td>
-                <td>{EVENT_LABELS[e.kind]}</td>
-                <td>
-                  {e.kind === "withdraw" && e.amount ? formatAmount(BigInt(Math.trunc(Number(e.amount)))) : null}
-                  {e.kind === "topup" && e.amount ? `+${formatAmount(BigInt(Math.trunc(Number(e.amount))))}` : null}
-                  {e.kind === "rate_change" && e.rate ? `${formatAmount(BigInt(Math.trunc(Number(e.rate))))}/s` : null}
-                  {e.kind === "status_change" && e.status ? e.status : null}
-                  {!e.amount && !e.rate && !e.status ? "—" : null}
-                </td>
-                <td>{e.txHash ? <code>{shortAddr(e.txHash)}</code> : "—"}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      )}
-    </section>
-  );
-}
-
-function Stat({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="card">
-      <div className="label">{label}</div>
-      <div className="value">{value}</div>
-    </div>
-  );
-}
-
-function StreamTable({
-  tab,
-  streams,
-  busyId,
-  selectedId,
-  onSelect,
-  onWithdraw,
-}: {
-  tab: Tab;
-  streams: StreamRow[];
-  busyId: string | null;
-  selectedId: string | null;
-  onSelect: (id: string) => void;
-  onWithdraw: (id: bigint) => void;
-}) {
-  const t = useTranslations("Dashboard");
-  const locale = useLocale();
-  return (
-    <table>
-      <thead>
-        <tr>
-          <th>{t("table.id")}</th>
-          <th>{tab === "employer" ? t("table.employee") : t("table.employer")}</th>
-          <th>{t("table.status")}</th>
-          <th>{t("table.claimable")}</th>
-          <th>{t("table.burnRate")}</th>
-          {tab === "employee" && <th />}
-        </tr>
-      </thead>
-      <tbody>
-        {streams.map((s) => (
-          <tr
-            key={s.id.toString()}
-            onClick={() => onSelect(s.id.toString())}
-            style={{
-              cursor: "pointer",
-              background: selectedId === s.id.toString() ? "rgba(0,0,0,0.05)" : undefined,
-            }}
-          >
-            <td>{s.id.toString()}</td>
-            <td>
-              <code>{shortAddr(tab === "employer" ? s.employee : s.employer)}</code>
-            </td>
-            <td>
-              <span className={`pill ${s.status_label}`}>
-                {t.has(`status.${s.status_label}`)
-                  ? t(`status.${s.status_label}`)
-                  : s.status_label}
-              </span>
-            </td>
-            <td>{formatAmount(s.claimable, locale)}</td>
-            <td>
-              {s.status_label === "Active"
-                ? formatRate(s.rate_per_second, locale)
-                : t("table.dash")}
-            </td>
-            {tab === "employee" && (
-              <td style={{ textAlign: "right" }}>
-                <button
-                  onClick={() => onWithdraw(s.id)}
-                  disabled={s.status_label !== "Active" || s.claimable <= 0n || busyId !== null}
-                >
-                  {busyId === s.id.toString() ? t("table.busy") : t("table.withdraw")}
-                </button>
-              </td>
             )}
-          </tr>
-        </thead>
-        <tbody>
-          {streams.map((s) => (
-            <tr key={s.id.toString()} id={`stream-${s.id.toString()}`}>
-              <td data-label="ID" className="sticky-col">
-                {s.id.toString()}
-              </td>
-              <td data-label={tab === "employer" ? "Employee" : "Employer"}>
-                <code>{shortAddr(tab === "employer" ? s.employee : s.employer)}</code>
-              </td>
-              <td data-label="Status">
-                <span className={`pill ${s.status_label}`}>{s.status_label}</span>
-              </td>
-              <td data-label="Claimable">{formatAmount(s.claimable)}</td>
-              <td data-label="Burn rate">
-                {s.status_label === "Active" ? `${formatAmount(s.rate_per_second)}/s` : "—"}
-              </td>
-              {tab === "employee" && (
-                <td data-label="Actions" style={{ textAlign: "right" }}>
-                  <button
-                    onClick={() => onWithdraw(s.id)}
-                    disabled={s.status_label !== "Active" || s.claimable <= 0n || busyId !== null}
-                  >
-                    {busyId === s.id.toString() ? "…" : "Withdraw"}
-                  </button>
-                </td>
-              )}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
+          </>
+        )}
+      </main>
+    </>
   );
 }
