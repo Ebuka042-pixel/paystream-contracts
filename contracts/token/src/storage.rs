@@ -144,7 +144,7 @@ pub fn set_paused(env: &Env, paused: bool) {
     env.storage().instance().set(&TokenDataKey::Paused, &paused);
 }
 
-/// TOK-15: 0 means uncapped.
+/// TOK-15/TOK-21: 0 means uncapped.
 pub fn max_supply(env: &Env) -> i128 {
     env.storage()
         .instance()
@@ -152,8 +152,35 @@ pub fn max_supply(env: &Env) -> i128 {
         .unwrap_or(0)
 }
 
+/// TOK-22: persist the cap; 0 means uncapped.
 pub fn set_max_supply(env: &Env, cap: i128) {
     env.storage().instance().set(&TokenDataKey::MaxSupply, &cap);
+}
+
+/// TOK-24: read the live allowance for `(owner, spender)` and, if `amount` is
+/// covered, decrement it in place. Returns `false` when the allowance is
+/// missing, expired, or insufficient. Expiry semantics match `allowance`.
+pub fn try_consume_allowance(
+    env: &Env,
+    owner: &Address,
+    spender: &Address,
+    amount: i128,
+) -> bool {
+    let key = TokenDataKey::Allowance(owner.clone(), spender.clone());
+    let (current, expiration_ledger): (i128, u32) =
+        env.storage().temporary().get(&key).unwrap_or((0, 0));
+    if env.ledger().sequence() > expiration_ledger {
+        return false;
+    }
+    if amount < 0 || current < amount {
+        return false;
+    }
+    let remaining = current - amount;
+    env.storage()
+        .temporary()
+        .set(&key, &(remaining, expiration_ledger));
+    extend_allowance_ttl(env, &key, expiration_ledger);
+    true
 }
 
 /// TOK-32: write-once SEP-41 metadata.
