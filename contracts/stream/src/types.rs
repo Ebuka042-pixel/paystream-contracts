@@ -289,6 +289,16 @@ pub struct PendingProtocolFee {
     pub unlock_time: u64,
 }
 
+/// Pending minimum-deposit change for the timelocked `set_min_deposit` flow (SEC-42).
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct PendingMinDeposit {
+    /// New minimum deposit that will take effect once the timelock elapses.
+    pub amount: i128,
+    /// Earliest ledger timestamp at which `execute_min_deposit` may run.
+    pub unlock_time: u64,
+}
+
 /// Storage keys.
 #[contracttype]
 pub enum DataKey {
