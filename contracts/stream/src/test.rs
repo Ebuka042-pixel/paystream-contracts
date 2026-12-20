@@ -71,6 +71,81 @@ fn make_stream_params(env: &Env, token: &Address, count: u32) -> soroban_sdk::Ve
     params
 }
 
+/// TEST-43: a full 50-stream batch succeeds and returns IDs in parameter order.
+#[test]
+fn test_create_streams_batch_full_50_returns_ordered_ids() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    client.set_min_deposit(&admin, &0, &100);
+
+    let params = make_stream_params(&env, &token_id, 50);
+    let ids = client.create_streams_batch(&employer, &params);
+
+    assert_eq!(ids.len(), 50);
+    assert_eq!(client.stream_count(), 50);
+    for i in 0..50u32 {
+        let id = ids.get(i).unwrap();
+        assert_eq!(id, u64::from(i) + 1, "ids must be sequential in param order");
+        let stream = client.get_stream(&id);
+        assert_eq!(stream.employee, params.get(i).unwrap().employee);
+        assert_eq!(stream.deposit, 100);
+    }
+}
+
+/// TEST-43: a failing entry surfaces its zero-based index in the panic message.
+#[test]
+#[should_panic(expected = "stream[7]: E002")]
+fn test_create_streams_batch_failure_surfaces_stream_index() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    client.set_min_deposit(&admin, &0, &100);
+
+    let mut params = make_stream_params(&env, &token_id, 50);
+    // Entry 7 has a zero deposit, which trips the per-stream deposit check.
+    let mut bad = params.get(7).unwrap();
+    bad.deposit = 0;
+    params.set(7, bad);
+
+    client.create_streams_batch(&employer, &params);
+}
+
+/// TEST-43: a failing entry aborts the whole batch (no partial state, no transfer).
+#[test]
+fn test_create_streams_batch_is_atomic_on_failure() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+    let token = paystream_token::TokenContractClient::new(&env, &token_id);
+
+    client.initialize(&admin);
+    client.set_min_deposit(&admin, &0, &100);
+
+    let mut params = make_stream_params(&env, &token_id, 50);
+    let mut bad = params.get(49).unwrap();
+    bad.deposit = 0;
+    params.set(49, bad);
+
+    let balance_before = token.balance(&employer);
+    let result = client.try_create_streams_batch(&employer, &params);
+    assert!(result.is_err(), "batch with an invalid entry must fail");
+
+    assert_eq!(client.stream_count(), 0, "no stream may be persisted");
+    assert_eq!(
+        token.balance(&employer),
+        balance_before,
+        "no tokens may be escrowed on a failed batch"
+    );
+}
+
 /// SC-61: batch creation must honor each stream's low_balance_threshold.
 #[test]
 fn test_create_streams_batch_honors_per_stream_low_balance_threshold() {
