@@ -229,6 +229,48 @@ fn test_linear_vest_cliff_delays_claimability() {
 }
 
 #[test]
+fn test_linear_vest_full_lifecycle_snapshot() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    let stream_id =
+        client.create_linear_vest(&employer, &employee, &token_id, &100_000, &100, &Some(20));
+
+    // Before cliff: nothing claimable.
+    env.ledger().with_mut(|ledger| ledger.timestamp += 19);
+    assert_eq!(client.claimable(&stream_id), 0);
+
+    // At cliff: accrual from start_time is released.
+    env.ledger().with_mut(|ledger| ledger.timestamp += 1);
+    assert_eq!(client.claimable(&stream_id), 20_000);
+
+    // Withdraw at cliff.
+    let withdrawn = client.withdraw(&employee, &stream_id);
+    assert_eq!(withdrawn, 20_000);
+    assert_eq!(client.get_stream(&stream_id).withdrawn, 20_000);
+
+    // Pause mid-vest, then resume: pause time shifts the vest end.
+    env.ledger().with_mut(|ledger| ledger.timestamp += 30);
+    client.pause_stream(&employer, &stream_id, &None);
+    env.ledger().with_mut(|ledger| ledger.timestamp += 25);
+    client.resume_stream(&employer, &stream_id);
+
+    // Accrual resumes from the pause point.
+    env.ledger().with_mut(|ledger| ledger.timestamp += 10);
+    assert_eq!(client.claimable(&stream_id), 10_000);
+
+    // Cancel and settle the remainder.
+    client.cancel_stream(&employer, &stream_id, &None);
+    let s = client.get_stream(&stream_id);
+    assert_eq!(s.status, StreamStatus::Cancelled);
+    assert_eq!(s.withdrawn, 30_000);
+}
+
+#[test]
 fn test_cancel_linear_vest_refunds_unvested_grant() {
     let (env, client) = setup();
     let admin = Address::generate(&env);
