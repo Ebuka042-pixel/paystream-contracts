@@ -3042,6 +3042,60 @@ fn test_archived_stream_index_queries_still_correct() {
     assert_eq!(s.employer, employer);
 }
 
+// ---------------------------------------------------------------------------
+// TEST-46 (#561) – archive_stream wait-period boundary
+// ---------------------------------------------------------------------------
+
+/// Archiving a closed stream is rejected just before `ARCHIVE_WAIT_PERIOD`
+/// elapses and succeeds exactly at the boundary; the archived stream stays
+/// readable via `get_stream` and its persistent entry is removed.
+#[test]
+fn test_archive_stream_wait_period_boundary() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    client.set_min_deposit(&admin, &0, &100);
+
+    let stream_id = client.create_stream(&employer, &employee, &token_id, &500, &10, &0, &None, &None);
+
+    // Exhaust the stream so it becomes eligible for archival.
+    env.ledger().with_mut(|l| l.timestamp += 100);
+    client.withdraw(&employee, &stream_id);
+    assert_eq!(client.get_stream(&stream_id).status, StreamStatus::Exhausted);
+
+    let ended_at = env.ledger().timestamp();
+    let wait = crate::storage::ARCHIVE_WAIT_PERIOD;
+
+    // One second before the wait period elapses: archiving must fail.
+    env.ledger().with_mut(|l| l.timestamp = ended_at + wait - 1);
+    let res = client.try_archive_stream(&employer, &stream_id);
+    assert_eq!(
+        res,
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            crate::types::ERR_ARCHIVE_TOO_EARLY
+        )))
+    );
+
+    // Exactly at the boundary: archiving succeeds.
+    env.ledger().with_mut(|l| l.timestamp = ended_at + wait);
+    client.archive_stream(&employer, &stream_id);
+
+    // The archived stream is still readable via get_stream.
+    let archived = client.get_stream(&stream_id);
+    assert_eq!(archived.status, StreamStatus::Exhausted);
+    assert_eq!(archived.employer, employer);
+    assert_eq!(archived.employee, employee);
+
+    // The persistent entry has been removed; the data now lives in temporary storage.
+    let key = crate::types::DataKey::Stream(stream_id);
+    assert!(!env.storage().persistent().has(&key));
+    assert!(env.storage().temporary().has(&key));
+}
+
 #[test]
 fn test_stream_count_by_token_multiple_tokens_and_batch() {
     use crate::types::StreamParams;
