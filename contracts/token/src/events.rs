@@ -61,3 +61,13 @@ pub fn emergency_drained(env: &Env, recipient: &Address, token: &Address, amount
         (token.clone(), amount),
     );
 }
+
+/// `["contract_ver"]` → `version` — the running contract version.
+///
+/// Emitted on `initialize` and `migrate` so indexers can record the running
+/// version (and detect upgrades) from events alone. The topic uses the short
+/// symbol `contract_ver` because `symbol_short!` is limited to 9 characters.
+pub fn contract_version(env: &Env, version: u32) {
+    env.events()
+        .publish((symbol_short!("contract_ver"),), version);
+}

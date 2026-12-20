@@ -174,6 +174,39 @@ After acceptance, update `ADMIN` / `ADMIN_ADDRESS` to the new identity.
 
 Upgrades use a 48-hour timelock (`TIMELOCK_DELAY = 172800` seconds). See the [upgrade guide](upgrade-guide.md) for building and verifying the WASM.
 
+### 5.1 Upgrade CI workflow (propose / verify / execute)
+
+The `upgrade-contract.yml` workflow automates the build-and-hash step and gates the on-chain calls behind manual `workflow_dispatch` inputs. It never executes an upgrade automatically.
+
+1. **Build & hash** (automatic on dispatch): builds the release WASM (`cargo build --release --target wasm32v1-none`), computes its SHA-256, and uploads the WASM plus `wasm-hash.txt` as workflow artifacts.
+2. **Propose** (`action=propose`): uploads the WASM and calls `propose_upgrade`, recording the WASM hash, contract ID, network, and timestamp in the upgrade audit log artifact.
+3. **Verify** (`action=verify`): reads the pending upgrade on-chain and checks the recorded hash matches the audited build.
+4. **Execute** (`action=execute`): refuses to run until the 48-hour timelock has elapsed since the recorded proposal timestamp, then re-reads the nonce and calls `execute_upgrade`.
+
+```bash
+# Propose (starts the timelock and records the hash)
+gh workflow run upgrade-contract.yml \
+  -f action=propose -f network="$NETWORK" -f contract_id="$STREAM_ID"
+
+# Verify the pending upgrade matches the audited hash
+gh workflow run upgrade-contract.yml \
+  -f action=verify -f network="$NETWORK" -f contract_id="$STREAM_ID"
+
+# Execute once the timelock has elapsed
+gh workflow run upgrade-contract.yml \
+  -f action=execute -f network="$NETWORK" -f contract_id="$STREAM_ID"
+```
+
+Each run appends an entry to the `upgrade-audit-log` artifact (JSON lines: `timestamp`, `network`, `contract_id`, `wasm_hash`, `action`, `actor`). Download it for the audit trail:
+
+```bash
+gh run download <RUN_ID> -n upgrade-audit-log
+```
+
+### 5.2 Manual upgrade procedure
+
+Use this if the workflow is unavailable:
+
 ```bash
 # Upload the new WASM and capture its hash
 export WASM_HASH=$(stellar contract upload --source "$ADMIN" --network "$NETWORK" \
@@ -195,6 +228,52 @@ stellar contract invoke --id "$STREAM_ID" --source "$ADMIN" --network "$NETWORK"
 # Confirm
 stellar contract invoke --id "$STREAM_ID" --source "$ADMIN" --network "$NETWORK" -- version
 ```
+
+Record the hash used in the audit log (append a JSON line to `upgrade-audit-log.jsonl`) so manual and CI upgrades share one trail.
+
+## 5b. Release SBOM (CycloneDX)
+
+Every release produces a CycloneDX SBOM generated from `Cargo.lock`, so consumers can audit the dependency tree of the shipped WASM.
+
+### 5b.1 Where to find it
+
+- **Release assets**: the GitHub release for the tag includes `sbom.cdx.json` (CycloneDX JSON) alongside the WASM and its hash.
+- **Workflow artifacts**: the `release` workflow uploads the same file as the `sbom` artifact, downloadable with:
+
+  ```bash
+  gh run download <RUN_ID> -n sbom
+  ```
+
+### 5b.2 Verifying and consuming the SBOM
+
+```bash
+# Confirm it is valid CycloneDX JSON and list components
+jq '.bomFormat, .specVersion, (.components | length)' sbom.cdx.json
+
+# List every dependency with its version
+jq -r '.components[] | "\(.name)@\(.version)"' sbom.cdx.json
+
+# Check whether a specific crate/version is present (e.g. after a CVE advisory)
+jq -e '.components[] | select(.name == "some-crate" and .version == "1.2.3")' sbom.cdx.json
+```
+
+Feed `sbom.cdx.json` into any CycloneDX-compatible scanner (for example `grype sbom:sbom.cdx.json` or `trivy sbom sbom.cdx.json`) to check for known vulnerabilities.
+
+### 5b.3 Regenerating locally
+
+Either tool produces an equivalent SBOM from `Cargo.lock`:
+
+```bash
+# Option A — cargo-cyclonedx
+cargo install cargo-cyclonedx --locked
+cargo cyclonedx --format json --all
+# writes <crate>.cdx.json next to each Cargo.toml
+
+# Option B — syft
+syft dir:. -o cyclonedx-json=sbom.cdx.json
+```
+
+Compare the local output against the released `sbom.cdx.json` to confirm the release was built from the expected dependency set.
 
 ## 6. Indexer event ingestion (idempotency & replay protection)
 

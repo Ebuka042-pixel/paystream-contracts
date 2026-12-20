@@ -8,6 +8,12 @@ Indexer-facing record of event schema changes. **Process:** any PR that adds, re
 
 Each entry lists the event, the change (added field / renamed topic / removed field) and migration steps for indexers.
 
+### v1.3 (2026-10-18) — token contract version event
+
+| Event | Change | Migration |
+|-------|--------|-----------|
+| `contract_version` | Added token-contract event `["contract_version"]` with data `[version]` (`u32`), emitted on `initialize` and `migrate` (#501) | Additive: no existing event, topic or data field changed. Indexers should record the latest `version` per token contract as the running contract version; contracts deployed before v1.3 emit no such event, so assume the version stamped in contract state (or `1` if absent) until the first `contract_version` event is observed |
+
 ### v1.2 (2026-10-11) — delegate withdrawals, schedules and immutable streams
 
 | Event | Change | Migration |
@@ -601,6 +607,27 @@ Emitted when the contract event version is stamped on `initialize` or re-stamped
 
 ---
 
+### contract_version
+
+Emitted by the **token contract** on `initialize` and re-emitted on `migrate`
+(#501). It carries the contract version stamped into contract state, so
+indexers can detect upgrades from events alone without reading contract state.
+
+**Topic**: `["contract_version"]` (unversioned, like all token-contract events)
+
+**Data**:
+- `version` (u32): The token contract version now stamped in contract state
+
+**Example**:
+```json
+{
+  "topic": ["contract_version"],
+  "data": [1]
+}
+```
+
+---
+
 ### migrate_progress
 
 Emitted by `migrate` while backfilling indexes for legacy streams. Bounded per call; emitted once per invocation with the progress after that call.
@@ -644,6 +671,19 @@ To detect the schema version from an event topic:
 3. If it's an unknown version, either:
    - Fail gracefully and log a warning
    - Implement a migration path if you have the schema documentation for that version
+
+### Recording the Running Contract Version
+
+Token contracts emit `contract_version` (topic `["contract_version"]`, data
+`[version]`) on `initialize` and again on every `migrate`. Indexers should:
+
+1. Match on `topic[0] == "contract_version"` (token events are unversioned).
+2. Store `data[0]` as the latest known version for the emitting token contract,
+   keyed by contract id, and overwrite it on each subsequent event.
+3. Treat the highest observed version as the running version; a `migrate`
+   re-emission with a higher value signals an upgrade.
+4. For contracts that have never emitted the event (deployed before v1.3),
+   fall back to the version stamped in contract state, or `1` if absent.
 
 ### Handling Schema Changes
 
@@ -737,6 +777,7 @@ on `topic[0] == "v1"` then `topic[1]`; unversioned events are matched on
 | `expired` | `expired` | unversioned |
 | `xfr_strm` | `xfr_strm` | unversioned |
 | `low_bal` | `low_bal` | unversioned |
+| `contract_version` | `contract_version` | unversioned (token contract, v1.3); record the latest `version` per token contract as the running version |
 
 Unknown topics (including unknown schema versions) are logged and skipped
 without failing ingestion.
@@ -747,6 +788,7 @@ without failing ingestion.
 |---------|------|---------|
 | v1.1 | 2026-10-04 | Added `metadata_updated`, `split_vest_created` |
 | v1.2 | 2026-10-11 | Added `withdraw_to`, `rate_schedule_set`, `milestone_schedule_set`, `stream_immutable` |
+| v1.3 | 2026-10-18 | Added token-contract `contract_version` event (emitted on `initialize`/`migrate`). No change to existing event topics or data |
 | v1 | 2026-09-27 | Initial schema version |
 | v1.1 | 2026-10-01 | Added `contract_event_version` instance value (stamped on `initialize`/`migrate`), `evt_ver` and `mig_prog` events. No change to existing event topics or data |
 

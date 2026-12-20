@@ -120,6 +120,7 @@ impl TokenContract {
         set_balance(&env, &admin, initial_supply);
         set_total_supply(&env, initial_supply);
         store_version(&env, TOKEN_CONTRACT_VERSION);
+        events::contract_version(&env, TOKEN_CONTRACT_VERSION);
         extend_instance_ttl(&env);
         Ok(())
     }
@@ -633,6 +634,7 @@ impl TokenContract {
         assert_admin_multisig(&env, &Vec::new(&env));
         consume_admin_nonce(&env, nonce);
         store_version(&env, TOKEN_CONTRACT_VERSION);
+        events::contract_version(&env, TOKEN_CONTRACT_VERSION);
         extend_instance_ttl(&env);
         Ok(())
     }
