@@ -47,6 +47,18 @@ jobs:
           PROPTEST_SEED: "0"
         run: cargo test --package paystream-stream-fuzz --bin prop_linear_vest_pause_resume
 
+      - name: Run proptest fuzz — split-stream beneficiary math (SC-117)
+        timeout-minutes: 10
+        env:
+          PROPTEST_SEED: "0"
+        run: cargo test --package paystream-stream-fuzz --bin fuzz_split_stream
+
+      - name: Run proptest fuzz — withdraw re-entrancy / auto top-up guard (SC-104)
+        timeout-minutes: 10
+        env:
+          PROPTEST_SEED: "0"
+        run: cargo test --package paystream-stream-fuzz --bin fuzz_withdraw_reentrancy
+
   token-fuzz:
     name: Proptest fuzz token (TOK-19)
     runs-on: ubuntu-latest

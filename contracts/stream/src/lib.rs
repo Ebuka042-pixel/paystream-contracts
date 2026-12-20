@@ -232,12 +232,56 @@ fn pay_recipients(env: &Env, stream: &Stream, amount: i128) -> Address {
     }
 }
 
+/// Assert the core accounting invariant `withdrawn <= deposit` (SC-105).
+///
+/// Also verifies that the currently claimable amount cannot exceed the
+/// un-withdrawn remainder (`claimable <= deposit - withdrawn`). This catches
+/// accounting drift early — e.g. a double-counted withdrawal or a top-up that
+/// failed to credit `deposit` — before it can be exploited.
+///
+/// The check is compiled in for debug/test builds and for release builds
+/// unless the `no-invariants` feature is enabled, so release deployments keep
+/// minimal overhead while still failing loudly on corruption.
+#[inline]
+fn assert_accounting_invariant(env: &Env, stream: &Stream, now: u64) {
+    #[cfg(any(debug_assertions, test, not(feature = "no-invariants")))]
+    {
+        assert!(
+            stream.withdrawn <= stream.deposit,
+            "invariant violated: withdrawn ({}) > deposit ({})",
+            stream.withdrawn,
+            stream.deposit
+        );
+        let claimable = stream_claimable_amount(env, stream, now);
+        let remaining = stream.deposit - stream.withdrawn;
+        assert!(
+            claimable <= remaining,
+            "invariant violated: claimable ({}) > deposit - withdrawn ({})",
+            claimable,
+            remaining
+        );
+    }
+    #[cfg(not(any(debug_assertions, test, not(feature = "no-invariants"))))]
+    {
+        let _ = (env, stream, now);
+    }
+}
+
 /// Applies a pre-authorized auto top-up after a withdraw when the stream's
 /// remaining balance falls below the configured trigger threshold.
 ///
 /// Uses `transfer_from`, so the employer must have approved the contract as
 /// spender. The top-up is skipped (never reverts the withdraw) when the cap is
 /// reached, the stream has ended, or allowance/balance is insufficient.
+///
+/// # Re-entrancy (SC-104)
+///
+/// `transfer_from` is an external call into a potentially malicious token
+/// contract. The stream's `locked` flag is asserted clear before the call and
+/// set for the duration of the top-up, so a re-entrant call into any guarded
+/// entrypoint (`withdraw`, `withdraw_to`, `settle_stream`, or a nested
+/// `maybe_auto_topup`) fails with `ERR_REENTRANT` instead of double-counting
+/// `deposit` or `total_topped_up`. The flag is cleared once state is finalised.
 fn maybe_auto_topup(env: &Env, stream: &mut Stream, now: u64) {
     let mut config = match get_auto_topup(env, stream.id) {
         Some(c) => c,
@@ -257,12 +301,20 @@ fn maybe_auto_topup(env: &Env, stream: &mut Stream, now: u64) {
         return;
     }
 
+    // SC-104: guard the top-up path against re-entrancy via token hooks.
+    assert!(!stream.locked, "{}", ERR_REENTRANT);
+    stream.locked = true;
+    save_stream(env, stream);
+
     let this = env.current_contract_address();
     let token_client = token::Client::new(env, &stream.token);
     if !matches!(
         token_client.try_transfer_from(&this, &stream.employer, &this, &amount),
         Ok(Ok(()))
     ) {
+        // Transfer failed: release the guard and leave state untouched.
+        stream.locked = false;
+        save_stream(env, stream);
         return;
     }
 
@@ -272,6 +324,9 @@ fn maybe_auto_topup(env: &Env, stream: &mut Stream, now: u64) {
     }
     config.total_topped_up += amount;
     set_auto_topup(env, stream.id, &config);
+    stream.locked = false;
+    save_stream(env, stream);
+    assert_accounting_invariant(env, stream, now);
     events::auto_topped_up(env, stream.id, amount, config.total_topped_up);
 }
 
@@ -2162,6 +2217,7 @@ impl StreamContract {
 
         set_stream_ended_at(&env, stream_id, now);
         stream.status = StreamStatus::Cancelled;
+        assert_accounting_invariant(&env, &stream, now);
         save_stream(&env, &stream);
         // The reason is advisory: it is recorded on-chain for reporting
         // consistency but never validated or enforced.
@@ -2229,6 +2285,7 @@ impl StreamContract {
 
             set_stream_ended_at(&env, stream_id, now);
             stream.status = StreamStatus::Cancelled;
+            assert_accounting_invariant(&env, &stream, now);
             save_stream(&env, &stream);
             events::stream_status_changed(&env, stream_id, &StreamStatus::Cancelled);
         }
@@ -2371,6 +2428,7 @@ impl StreamContract {
         set_stream_ended_at(&env, stream_id, now);
         stream.status = StreamStatus::Exhausted;
         stream.locked = false;
+        assert_accounting_invariant(&env, &stream, now);
         save_stream(&env, &stream);
         if amount > 0 {
             let owner = receipt_owner(&env, &stream);
@@ -2814,6 +2872,7 @@ impl StreamContract {
         token_client.transfer(&env.current_contract_address(), &to, &amount);
 
         stream.locked = false;
+        assert_accounting_invariant(&env, &stream, now);
         save_stream(&env, &stream);
         events::withdraw_to(&env, stream_id, &employee, &to, amount);
         amount
@@ -3818,6 +3877,35 @@ impl StreamContract {
     /// `u64` count; 0 if the address has no streams.
     pub fn stream_count_by_employee(env: Env, employee: Address) -> u64 {
         stream_ids_by_employee(&env, &employee).len() as u64
+    }
+
+    /// Keeper self-check: verify that the employer/employee index lengths agree
+    /// with the global `stream_count` (SC-106).
+    ///
+    /// Index drift (e.g. a stream indexed twice or never indexed) can leave
+    /// `EmployerStreams`/`EmployeeStreams` out of sync with `StreamCount`.
+    /// Keepers can call this periodically and alert when `consistent` is false.
+    ///
+    /// # Returns
+    /// `(consistent, stream_count, employer_index_total, employee_index_total)`
+    /// where `consistent` is `true` only when both index totals equal
+    /// `stream_count`.
+    pub fn check_index_consistency(env: Env) -> (bool, u64, u64, u64) {
+        let stream_count = storage::stream_count(&env) as u64;
+        let mut employer_total: u64 = 0;
+        let mut employee_total: u64 = 0;
+        for stream_id in 0..stream_count {
+            if let Some(stream) = load_stream(&env, stream_id) {
+                employer_total = employer_total.saturating_add(
+                    storage::stream_ids_by_employer_len(&env, &stream.employer) as u64,
+                );
+                employee_total = employee_total.saturating_add(
+                    stream_ids_by_employee(&env, &stream.employee).len() as u64,
+                );
+            }
+        }
+        let consistent = employer_total == stream_count && employee_total == stream_count;
+        (consistent, stream_count, employer_total, employee_total)
     }
 
     /// Return the lifetime total already withdrawn across all of `employee`'s

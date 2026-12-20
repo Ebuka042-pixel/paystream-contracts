@@ -147,6 +147,54 @@ stellar contract invoke --id "$STREAM_ID" --source "$ADMIN" --network "$NETWORK"
   -- expire_streams --admin "$ADMIN_ADDRESS" --nonce "$NONCE" --stream_ids '[<IDS>]'
 ```
 
+## 3c. Keeper: index consistency check (`check_index_consistency`)
+
+After bugs that mutate the `EmployerStreams` / `EmployeeStreams` indexes without updating `StreamCount` (or vice versa), the indexes can drift from the stream count. The read-only `check_index_consistency` query compares the length of each index against `stream_count` and reports any drift. It takes no nonce and requires no auth, so keepers can run it on a schedule.
+
+```bash
+stellar contract invoke --id "$STREAM_ID" --source "$KEEPER" --network "$NETWORK" \
+  -- check_index_consistency
+```
+
+The result is a tuple of `(consistent: bool, stream_count: u32, employer_index_len: u32, employee_index_len: u32)`:
+
+- `consistent == true` — both index lengths equal `stream_count`; nothing to do.
+- `consistent == false` — at least one index length differs from `stream_count`. Compare the reported lengths to determine which index drifted:
+  - `employer_index_len != stream_count` — the employer index is out of sync.
+  - `employee_index_len != stream_count` — the employee index is out of sync.
+
+### 3c.1 Scheduling as a periodic keeper check
+
+Run the query on a fixed interval (e.g. every 5 minutes) alongside the other keeper loops, and alert when `consistent` is `false`:
+
+```bash
+# Example cron entry (every 5 minutes)
+*/5 * * * * /path/to/keeper/check_index_consistency.sh >> /var/log/keeper-consistency.log 2>&1
+```
+
+A minimal check script that exits non-zero on drift (so cron/monitoring can alert):
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+result=$(stellar contract invoke --id "$STREAM_ID" --source "$KEEPER" --network "$NETWORK" \
+  -- check_index_consistency)
+echo "$(date -u +%FT%TZ) $result"
+# result is printed as e.g. [true, 42, 42, 42]; fail if the first element is not true
+case "$result" in
+  \[true,*) exit 0 ;;
+  *) echo "INDEX DRIFT DETECTED: $result" >&2; exit 1 ;;
+esac
+```
+
+### 3c.2 Responding to drift
+
+Drift is a state-consistency incident, not something a keeper can repair by calling a mutating function. When the check reports `consistent == false`:
+
+1. Record the reported `stream_count`, `employer_index_len`, and `employee_index_len` from the log.
+2. Pause the contract (section 2) to stop further state changes while investigating.
+3. Escalate to the contract admin with the drift report; recovery requires an upgrade or migration (section 5).
+
 ## 4. Admin transfer
 =======
 

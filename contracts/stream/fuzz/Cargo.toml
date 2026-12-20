@@ -50,6 +50,10 @@ name = "fuzz_transfer_withdraw_all"
 path = "src/fuzz_transfer_withdraw_all.rs"
 
 [[bin]]
+name = "fuzz_split_withdraw"
+path = "src/fuzz_split_withdraw.rs"
+
+[[bin]]
 name = "prop_claimable_invariant"
 path = "src/prop_claimable_invariant.rs"
 
