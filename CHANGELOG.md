@@ -5,9 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+> **Note:** Entries below the `0.2.0` section are historical and were maintained by hand.
+> From this point forward, this file is generated and updated automatically by
+> [release-please](https://github.com/googleapis/release-please) from conventional commit
+> PR titles (see `release-please-config.json` and `.github/workflows/release-please.yml`).
+> Do not edit the generated sections manually — release-please will overwrite them on the
+> next release. Commit messages must follow
+> [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `chore:`,
+> `docs:`, `refactor:`, `perf:`, `test:`, `ci:`, `build:`, `revert:`), with `!` or a
+> `BREAKING CHANGE:` footer for breaking changes.
+
 ## [Unreleased]
 
-_Changes after the v0.2.0 release will be listed here._
+_Changes after the v0.2.0 release are tracked automatically by release-please and will be
+listed here (and in the next tagged release section) when the release PR is merged._
 
 ## [0.2.0] - Unreleased
 
