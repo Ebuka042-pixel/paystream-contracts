@@ -28,6 +28,62 @@ building custom tooling.
 
 ---
 
+## Access-Control Matrix
+
+Every stream-contract entrypoint, the caller role it requires, whether Soroban
+`require_auth` is enforced, and any nonce or timelock requirement. Roles:
+
+- **anyone** — no caller restriction (read-only views, or permissionless calls).
+- **employer** — the stream's `employer` address.
+- **employee** — the stream's `employee` address (or current receipt owner).
+- **admin** — the address stored under `DataKey::Admin`.
+
+| Entrypoint | Caller role | Auth | Nonce | Timelock |
+|---|---|---|---|---|
+| `initialize` | anyone (first caller becomes admin) | `admin.require_auth()` | — | — |
+| `propose_admin` | admin | `admin.require_auth()` | consumes admin nonce | — |
+| `accept_admin` | pending admin | `new_admin.require_auth()` | must match pending nonce | — |
+| `cancel_admin_transfer` | admin | `admin.require_auth()` | consumes admin nonce | — |
+| `set_max_deposit` | admin | `admin.require_auth()` | consumes admin nonce | — |
+| `set_max_creates_per_ledger` | admin | `admin.require_auth()` | consumes admin nonce | — |
+| `set_low_balance_threshold` | admin | `admin.require_auth()` | consumes admin nonce | — |
+| `set_token_allowlist_enabled` | admin | `admin.require_auth()` | consumes admin nonce | — |
+| `add_token_to_allowlist` | admin | `admin.require_auth()` | consumes admin nonce | — |
+| `pause` / `unpause` | admin | `admin.require_auth()` | consumes admin nonce | — |
+| `propose_upgrade` | admin | `admin.require_auth()` | consumes admin nonce | starts upgrade timelock |
+| `execute_upgrade` | admin | `admin.require_auth()` | — | upgrade timelock elapsed |
+| `cancel_upgrade` | admin | `admin.require_auth()` | consumes admin nonce | — |
+| `migrate` | admin | `admin.require_auth()` | — | — |
+| `create_stream` | employer | `employer.require_auth()` | — | — |
+| `create_streams_batch` | employer | `employer.require_auth()` | — | — |
+| `withdraw` | employee | `employee.require_auth()` | — | — |
+| `withdraw_all` | employee | `employee.require_auth()` | — | — |
+| `transfer_receipt` | current receipt owner | `owner.require_auth()` | — | — |
+| `cancel_stream` | employer | `employer.require_auth()` | — | — |
+| `batch_cancel` | employer | `employer.require_auth()` | — | — |
+| `top_up` | employer | `employer.require_auth()` | — | — |
+| `set_auto_topup` | employer | `employer.require_auth()` | — | — |
+| `set_stream_metadata` | employer | `employer.require_auth()` | — | — |
+| `set_stream_cliff` | employer | `employer.require_auth()` | — | — |
+| `set_split_beneficiaries` | employer | `employer.require_auth()` | — | — |
+| `save_template` / `delete_template` | employer | `employer.require_auth()` | — | — |
+| `drain` | admin | `admin.require_auth()` | consumes admin nonce | drain timelock elapsed |
+| `get_stream`, `get_streams_by_employer`, `get_streams_by_employee`, `get_streams_in_range`, `get_stream_cliff`, `get_stream_metadata`, `get_split_beneficiaries`, `get_auto_topup`, `get_admin`, `get_admin_nonce`, `get_pending_admin`, `get_pending_admin_nonce`, `get_pending_upgrade`, `version`, `contract_event_version`, `is_token_allowlist_enabled`, `is_token_in_allowlist`, `claimable` | anyone | none (read-only) | — | — |
+
+Notes:
+
+- **Nonce** — admin mutations consume the stored admin nonce (`consume_admin_nonce`);
+  a stale or replayed nonce fails with `Error::BadNonce` (E009).
+- **Timelock** — `execute_upgrade` requires the upgrade timelock
+  (`UPGRADE_TIMELOCK`) to have elapsed since `propose_upgrade`; `drain` requires
+  the drain timelock (`DRAIN_TIMELOCK_SECONDS`) to have elapsed since the drain
+  was proposed.
+- **Least privilege** — admin-only entrypoints are limited to global parameters,
+  upgrades, and emergency drain; per-stream mutations are restricted to the
+  stream's employer, employee, or receipt owner. Views are permissionless.
+
+---
+
 ## REST API (v1)
 
 The backend exposes the indexed stream data over a versioned REST API so
