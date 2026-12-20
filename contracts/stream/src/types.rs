@@ -191,6 +191,40 @@ pub struct StreamSummary {
     pub rate: i128,
 }
 
+/// Per-employer slice of an employee's aggregate view (PROD-51 / #611).
+///
+/// Groups every stream an employee holds from a single employer, exposing the
+/// summed claimable amount and the per-stream payment history.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmployerAggregate {
+    /// Employer that funds the streams in this group.
+    pub employer: Address,
+    /// Sum of `claimable` across all streams in this group.
+    pub total_claimable: i128,
+    /// Sum of `withdrawn` across all streams in this group.
+    pub total_withdrawn: i128,
+    /// Per-stream summaries for this employer, in employee index order.
+    pub streams: Vec<StreamSummary>,
+}
+
+/// Multi-employer aggregate view for one employee (PROD-51 / #611).
+///
+/// Only ever returned to the authenticated employee themselves, so no other
+/// party can read an employee's cross-employer payment history.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmployeeAggregate {
+    /// Employee the aggregate belongs to.
+    pub employee: Address,
+    /// Sum of `claimable` across every employer stream.
+    pub total_claimable: i128,
+    /// Sum of `withdrawn` across every employer stream.
+    pub total_withdrawn: i128,
+    /// Groups, one per distinct employer, in first-seen employee index order.
+    pub employers: Vec<EmployerAggregate>,
+}
+
 /// Cold (rarely-read) stream fields relocated out of the hot `Stream` entry
 /// per ADR-004 to reduce per-stream rent.
 ///
