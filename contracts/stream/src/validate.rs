@@ -81,6 +81,25 @@ pub fn validate_stop_time_cap(stop_time: u64, now: u64) {
     }
 }
 
+/// Validate an optional scheduled start time (PROD-45).
+///
+/// A `start_time` of 0 means "start now" and is always allowed.
+///
+/// # Errors
+/// - [`Error::StartTimePast`] if `start_time` is non-zero and before `now`
+/// - [`Error::StartAfterStop`] if `stop_time` is non-zero and `start_time >= stop_time`
+pub fn validate_start_time(start_time: u64, stop_time: u64, now: u64) -> Result<(), Error> {
+    if start_time > 0 {
+        if start_time < now {
+            return Err(Error::StartTimePast);
+        }
+        if stop_time > 0 && start_time >= stop_time {
+            return Err(Error::StartAfterStop);
+        }
+    }
+    Ok(())
+}
+
 /// Validate an optional cliff against the stream's stop time (PROD-17).
 ///
 /// # Errors

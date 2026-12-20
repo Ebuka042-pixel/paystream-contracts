@@ -218,6 +218,9 @@ pub struct StreamParams {
     /// starts from `cliff_time` once passed. Must be <= `stop_time` when both
     /// are set.
     pub cliff_time: Option<u64>,
+    /// Optional scheduled start timestamp (PROD-45). 0 means "start now".
+    /// Accrual begins at `start_time` (or the cliff, if later).
+    pub start_time: u64,
     /// Optional lifetime-withdrawable cap (SC-97). When set, the stream stops
     /// accruing/withdrawing once `withdrawn` reaches this value. `None` means
     /// no cap.
