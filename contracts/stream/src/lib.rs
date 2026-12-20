@@ -298,6 +298,8 @@ impl StreamContract {
     /// - Panics if `admin` auth fails (SDK-enforced; cannot be returned as `Error`)
     /// - [`Error::AlreadyInitialized`] if the contract has already been initialised
     pub fn initialize(env: Env, admin: Address) -> Result<(), Error> {
+        // SEC-51: on mainnet the admin must be a multisig account; the
+        // signer set and threshold are configured via `set_admin_signers`.
         if env.storage().instance().has(&DataKey::Admin) {
             return Err(Error::AlreadyInitialized);
         }
