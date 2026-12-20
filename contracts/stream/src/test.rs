@@ -332,6 +332,42 @@ fn test_protocol_fee_disabled_locks_full_deposit_and_transfers_nothing() {
     assert!(client.get_protocol_fee_config().is_none());
 }
 
+/// SEC-43 (#589): the 100 bps cap is enforced at the boundary, cannot be
+/// bypassed by batch creation, and is reflected by the fee-config query.
+#[test]
+fn test_protocol_fee_cap_enforced_and_batch_respects_cap() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+    let token = paystream_token::TokenContractClient::new(&env, &token_id);
+
+    client.initialize(&admin);
+
+    // 100 bps is the inclusive cap and is accepted.
+    client.set_protocol_fee(&admin, &0, &100, &treasury);
+    assert_eq!(client.get_protocol_fee(), (100, Some(treasury.clone())));
+
+    // Anything above the cap is rejected and leaves the stored fee untouched.
+    let res = client.try_set_protocol_fee(&admin, &1, &101, &treasury);
+    assert_eq!(res, Err(Ok(Error::InvalidProtocolFee)));
+    assert_eq!(client.get_protocol_fee(), (100, Some(treasury.clone())));
+
+    // Batch creation applies the capped fee to every stream: 1% of 100_000.
+    let gross: i128 = 100_000;
+    let expected_fee: i128 = 1_000;
+    let ids = client.create_streams_batch(
+        &employer,
+        &vec![&env, (employee.clone(), token_id.clone(), gross, 10u64, 0u64)],
+    );
+    assert_eq!(ids.len(), 1);
+    let stream = client.get_stream(&ids.get(0).unwrap());
+    assert_eq!(stream.deposit, gross - expected_fee);
+    assert_eq!(token.balance(&treasury), expected_fee);
+}
+
 #[test]
 fn test_protocol_fee_above_one_percent_is_rejected() {
     let (env, client) = setup();
