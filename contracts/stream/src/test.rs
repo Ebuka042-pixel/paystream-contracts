@@ -5669,6 +5669,72 @@ fn test_auto_topup_skipped_when_allowance_insufficient() {
 }
 
 // -----------------------------------------------------------------------
+// TEST-49 (#564): auto-topup cap boundary and max_total clamping
+// -----------------------------------------------------------------------
+
+/// When the remaining cap (max_total - total_topped_up) is smaller than
+/// topup_amount, the top-up is clamped to the remaining cap and the emitted
+/// event reports the clamped amount and the final cumulative total.
+#[test]
+fn test_auto_topup_clamped_to_remaining_max_total() {
+    use soroban_sdk::testutils::Events as _;
+    use soroban_sdk::{symbol_short, vec, IntoVal, Val, Vec as SdkVec};
+
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    // deposit=1_000, rate=10/s
+    let id = client.create_stream(&employer, &employee, &token_id, &1_000, &10, &0, &None, &None);
+    // trigger=500, topup=400, max_total=500 → second top-up clamps to 100
+    client.set_auto_topup(&employer, &id, &500, &400, &500);
+
+    // First withdraw: 60s → withdrawn=600 → remaining=400 < 500 → top up 400
+    env.ledger().with_mut(|l| l.timestamp += 60);
+    client.withdraw(&employee, &id);
+    let config = client.get_auto_topup_config(&id).unwrap();
+    assert_eq!(config.total_topped_up, 400, "first top-up should be 400");
+
+    // Second withdraw: remaining drops below trigger again → clamped to 100
+    env.ledger().with_mut(|l| l.timestamp += 40);
+    client.withdraw(&employee, &id);
+    let config2 = client.get_auto_topup_config(&id).unwrap();
+    assert_eq!(
+        config2.total_topped_up, 500,
+        "total_topped_up must stop at max_total"
+    );
+
+    // The last auto_topped_up event must report amount=100, total=500
+    let events = crate::test::all_events(&env);
+    let at_events: std::vec::Vec<Val> = events
+        .iter()
+        .filter(|(_, topics, _): &(_, SdkVec<Val>, Val)| {
+            *topics
+                == vec![
+                    &env,
+                    symbol_short!("v1").into_val(&env),
+                    symbol_short!("at_up").into_val(&env),
+                    id.into_val(&env),
+                ]
+        })
+        .map(|(_, _, data)| data)
+        .collect::<std::vec::Vec<Val>>();
+    assert_eq!(at_events.len(), 2, "expected 2 auto_topped_up events");
+    let (ev_amount, ev_total): (i128, i128) = at_events[1].into_val(&env);
+    assert_eq!(ev_amount, 100, "clamped top-up amount mismatch");
+    assert_eq!(ev_total, 500, "cumulative total mismatch");
+
+    // Third withdraw: cap fully exhausted → no further top-up
+    env.ledger().with_mut(|l| l.timestamp += 40);
+    client.withdraw(&employee, &id);
+    let config3 = client.get_auto_topup_config(&id).unwrap();
+    assert_eq!(config3.total_topped_up, 500, "cap must not be exceeded");
+}
+
+// -----------------------------------------------------------------------
 // auto_topped_up event carries correct amount and cumulative total
 // -----------------------------------------------------------------------
 
