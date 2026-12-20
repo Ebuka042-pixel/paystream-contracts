@@ -306,6 +306,10 @@ pub enum DataKey {
     AdminNonce,
     /// Contract-wide pause flag.
     Paused,
+    /// Circuit-breaker configuration (SEC-52): `CircuitBreakerConfig`.
+    CircuitBreakerConfig,
+    /// Circuit-breaker trip counter (SEC-52): number of automatic trips so far.
+    CircuitBreakerTrips,
     /// Pending admin for two-step admin transfer.
     PendingAdmin,
     /// Nonce bound to the pending admin proposal (front-running protection).
