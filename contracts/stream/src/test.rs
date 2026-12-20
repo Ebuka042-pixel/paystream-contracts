@@ -4610,6 +4610,83 @@ fn test_expire_streams_batch_summary_event() {
     }
 }
 
+/// Issue #560 – expire_streams grace-period boundary.
+///
+/// Eligibility requires `now > stop_time + GRACE_PERIOD`, so a stream is still
+/// skipped at exactly `stop_time + GRACE_PERIOD` and expires one second later.
+#[test]
+fn test_expire_streams_grace_period_boundary() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    env.ledger().with_mut(|l| l.timestamp = 1_000_000);
+
+    let stop_time: u64 = 1_000_100;
+    let id = client.create_stream(&employer, &employee, &token_id, &100, &1, &stop_time, &None, &None);
+
+    // Clear claimable so only the grace-period boundary decides eligibility.
+    env.ledger().with_mut(|l| l.timestamp = stop_time + 1);
+    client.withdraw(&employee, &id);
+
+    // Exactly at stop_time + GRACE_PERIOD: not yet eligible, no state mutation.
+    env.ledger().with_mut(|l| l.timestamp = stop_time + crate::GRACE_PERIOD);
+    let mut ids = soroban_sdk::Vec::new(&env);
+    ids.push_back(id);
+    client.expire_streams(&admin, &0, &ids);
+    assert_eq!(client.admin_nonce(), 1);
+    assert_eq!(client.get_stream(&id).status, StreamStatus::Active);
+
+    // One second past the grace period: eligible and transitioned to Exhausted.
+    env.ledger().with_mut(|l| l.timestamp = stop_time + crate::GRACE_PERIOD + 1);
+    client.expire_streams(&admin, &1, &ids);
+    assert_eq!(client.admin_nonce(), 2);
+    assert_eq!(client.get_stream(&id).status, StreamStatus::Exhausted);
+}
+
+/// expire_streams skips active-only streams (no stop_time) and streams with
+/// claimable > 0, leaving their state untouched.
+#[test]
+fn test_expire_streams_skips_active_only_and_claimable() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    env.ledger().with_mut(|l| l.timestamp = 1_000_000);
+
+    // Active-only stream: no stop_time, so it can never expire.
+    let id_active_only = client.create_stream(&employer, &employee, &token_id, &10_000, &1, &0, &None, &None);
+
+    // Stream with claimable > 0 at expiry time (never withdrawn).
+    let stop_time: u64 = 1_000_100;
+    let id_claimable = client.create_stream(&employer, &employee, &token_id, &10_000, &1, &stop_time, &None, &None);
+
+    env.ledger().with_mut(|l| l.timestamp = stop_time + crate::GRACE_PERIOD + 1);
+
+    let mut ids = soroban_sdk::Vec::new(&env);
+    ids.push_back(id_active_only);
+    ids.push_back(id_claimable);
+    client.expire_streams(&admin, &0, &ids);
+
+    // Nonce is consumed even though every stream was skipped.
+    assert_eq!(client.admin_nonce(), 1);
+
+    // No state mutation on skip.
+    let s_active_only = client.get_stream(&id_active_only);
+    assert_eq!(s_active_only.status, StreamStatus::Active);
+    assert_eq!(s_active_only.stop_time, 0);
+
+    let s_claimable = client.get_stream(&id_claimable);
+    assert_eq!(s_claimable.status, StreamStatus::Active);
+    assert_eq!(s_claimable.stop_time, stop_time);
+}
+
 /// expire_streams with still-claimable tokens skips that stream.
 #[test]
 fn test_expire_streams_still_claimable_skipped() {
