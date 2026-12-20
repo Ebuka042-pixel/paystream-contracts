@@ -268,6 +268,10 @@ pub enum SettleAuthMode {
 }
 
 /// Pending upgrade proposal for the time-lock upgrade mechanism (SEC-02).
+///
+/// Also records the hash of the WASM that was last executed so that
+/// [`crate::StreamContract::migrate`] can verify the running WASM hash
+/// against the proposed hash (SEC-50).
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct PendingUpgrade {
