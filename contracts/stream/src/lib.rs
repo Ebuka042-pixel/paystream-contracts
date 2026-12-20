@@ -668,6 +668,9 @@ impl StreamContract {
             validate_rate_schedule(schedule);
         }
 
+        // SC-67: reject tokens not on the allowlist when it is enforced.
+        storage::assert_token_allowed(&env, &token_address);
+
         // SEC-24: enforce per-employer, per-ledger stream creation rate limit.
         check_and_increment_create_rate(&env, &employer, 1);
 
