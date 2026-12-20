@@ -35,6 +35,15 @@ pub const MAX_MAX_BATCH_SIZE: u32 = 200;
 /// Maximum number of entries allowed in a stream's metadata map.
 pub const MAX_METADATA_ENTRIES: u32 = 8;
 
+/// Maximum number of streams a single employee address may be indexed in
+/// (`DataKey::EmployeeStreams`). Bounds the per-employee index size so a
+/// malicious employer cannot grow an employee's index without limit.
+pub const MAX_STREAMS_PER_EMPLOYEE: u32 = 1_000;
+
+/// Error returned when an employee's stream index would exceed
+/// `MAX_STREAMS_PER_EMPLOYEE`.
+pub const ERR_EMPLOYEE_INDEX_FULL: u32 = 0x1005;
+
 /// Maximum number of stream IDs accepted by `withdraw_batch`.
 pub const MAX_WITHDRAW_BATCH_SIZE: u32 = 50;
 
