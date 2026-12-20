@@ -3008,6 +3008,42 @@ fn test_stream_count_by_token_multiple_tokens_and_batch() {
     assert_eq!(client.stream_count_by_token(&token_b), 1);
 }
 
+/// TEST-48: after `transfer_receipt` the new holder can withdraw, the original
+/// holder's withdraw reverts with E016, and the employee index lists the new
+/// holder.
+#[test]
+fn test_transfer_receipt_then_withdraw_by_new_holder() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let new_holder = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    let stream_id =
+        client.create_stream(&employer, &employee, &token_id, &10_000, &10, &0, &None, &None);
+
+    // Accrue 100 seconds of earnings before the receipt changes hands.
+    env.ledger().with_mut(|l| l.timestamp += 100);
+
+    client.transfer_receipt(&employee, &new_holder, &stream_id);
+    assert_eq!(client.receipt_owner(&stream_id), new_holder);
+
+    // The employee index now points at the new holder.
+    assert!(client.stream_ids_by_employee(&new_holder).contains(stream_id));
+    assert_eq!(client.stream_count_by_employee(&new_holder), 1);
+
+    // The original holder can no longer withdraw (E016).
+    let original = client.try_withdraw(&employee, &stream_id);
+    assert!(original.is_err());
+
+    // The new holder withdraws successfully.
+    let withdrawn = client.withdraw(&new_holder, &stream_id);
+    assert_eq!(withdrawn, 1_000);
+    assert_eq!(client.get_stream(&stream_id).withdrawn, 1_000);
+}
+
 #[test]
 fn test_stream_ids_by_token_multiple_tokens_and_pagination() {
     let (env, client) = setup();
