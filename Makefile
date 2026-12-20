@@ -1,6 +1,6 @@
 .PHONY: build test integration-test fmt fmt-check lint deny clean deploy-local deploy-testnet setup setup-hooks create-stream
 .PHONY: build test integration-test fmt fmt-check lint deny clean deploy-local deploy-testnet setup setup-hooks stream-status
-.PHONY: indexer api migrate
+.PHONY: indexer api migrate check-interface check-interface-token
 
 build:
 	stellar contract build
@@ -159,3 +159,15 @@ stream-status:
 		exit 1; \
 	fi
 	@./scripts/stream-status.sh "$(CONTRACT_ID)" "$(EMPLOYER)" "$(NETWORK)"
+
+# Verify the committed contract interface.json files match the built contracts.
+# Fails on drift; regenerate with `make check-interface-token` (or the stream
+# equivalent) and commit the updated interface.json.
+check-interface:
+	./scripts/check-interface.sh
+
+# Regenerate contracts/token/interface.json from the token contract and verify
+# it matches the committed copy. Run this after changing any public contract
+# signature, then commit the updated interface.json.
+check-interface-token:
+	./scripts/check-interface.sh token

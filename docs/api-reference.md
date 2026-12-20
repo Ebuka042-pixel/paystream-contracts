@@ -2676,6 +2676,111 @@ stellar contract invoke --id <TOKEN_ID> --source <ANY_KEY> --network testnet \
 
 ---
 
+### `increase_allowance`
+
+Atomically increase the allowance granted by `owner` to `spender` by `delta`
+(SEP-41 convention, TOK-27). The new allowance is computed relative to the
+current allowance, which avoids the lost-update race of read-modify-write
+`approve` calls. If the existing allowance has expired it is treated as `0`
+before the increase is applied.
+
+**Caller:** `owner` (requires auth)
+
+| Parameter | Type | Description |
+|---|---|---|
+| `owner` | `Address` | Token owner |
+| `spender` | `Address` | Address whose allowance is increased |
+| `delta` | `i128` | Amount to add to the current allowance (must be > 0) |
+| `expiration_ledger` | `u32` | Last ledger sequence at which the resulting allowance is valid |
+
+**Returns:** `i128` — the new allowance amount
+
+**Errors:**
+- Panics if `delta` ≤ 0
+- Panics if `expiration_ledger` is before the current ledger sequence
+- T001 if `current_allowance + delta` would overflow `i128`
+
+**Events:** emits `approve` with topics `("approve", owner, spender)` and data
+`(amount, expiration_ledger)`, where `amount` is the new allowance.
+
+**Example:**
+```bash
+stellar contract invoke --id <TOKEN_ID> --source <OWNER_KEY> --network testnet \
+  -- increase_allowance --owner <OWNER_ADDRESS> --spender <SPENDER_ADDRESS> \
+  --delta 1000 --expiration_ledger 1000000
+```
+
+---
+
+### `decrease_allowance`
+
+Atomically decrease the allowance granted by `owner` to `spender` by `delta`
+(SEP-41 convention, TOK-27). The new allowance is computed relative to the
+current allowance. If the existing allowance has expired it is treated as `0`.
+The allowance is floored at `0`: decreasing by more than the current allowance
+revokes the allowance (sets it to `0`) rather than failing.
+
+**Caller:** `owner` (requires auth)
+
+| Parameter |Type | Description |
+|---|---|---|
+| `owner` | `Address` | Token owner |
+| `spender` | `Address` | Address whose allowance is decreased |
+| `delta` | `i128` | Amount to subtract from the current allowance (must be > 0) |
+| `expiration_ledger` | `u32` | Last ledger sequence at which the resulting allowance is valid |
+
+**Returns:** `i128` — the new allowance amount (`0` when revoked)
+
+**Errors:**
+- Panics if `delta` ≤ 0
+- Panics if `expiration_ledger` is before the current ledger sequence
+
+**Revocation:** when the resulting allowance is `0` the allowance is revoked
+and `allowance(owner, spender)` returns `0` regardless of the expiration.
+
+**Events:** emits `approve` with topics `("approve", owner, spender)` and data
+`(amount, expiration_ledger)`, where `amount` is the new allowance (`0` on
+revocation).
+
+**Example:**
+```bash
+stellar contract invoke --id <TOKEN_ID> --source <OWNER_KEY> --network testnet \
+  -- decrease_allowance --owner <OWNER_ADDRESS> --spender <SPENDER_ADDRESS> \
+  --delta 500 --expiration_ledger 1000000
+```
+
+---
+
+### `allowances_by_owner`
+
+Read-only, paginated enumeration of the active allowances granted by an owner
+(TOK-28), for dashboards and auditors reviewing approvals. Returns
+`(spender, amount, expiration_ledger)` triples for allowances that are still
+active at the current ledger sequence; expired allowances (and allowances with
+a zero amount) are filtered out.
+
+**Caller:** Anyone (no auth required)
+
+| Parameter | Type | Description |
+|---|---|---|
+| `owner` | `Address` | Token owner whose allowances are listed |
+| `offset` | `u32` | Number of active allowances to skip |
+| `limit` | `u32` | Maximum number of entries to return; capped at 50, `0` returns an empty vector |
+
+**Returns:** `Vec<(Address, i128, u32)>` — `(spender, amount, expiration_ledger)`
+pairs for active allowances, in spender order; empty when the owner has no
+active allowances or `offset` is at or beyond the total.
+
+**Errors:** None (an owner with no allowances returns an empty vector)
+
+**Example:**
+```bash
+stellar contract invoke --id <TOKEN_ID> --source <ANY_KEY> --network testnet \
+  -- allowances_by_owner --owner <OWNER_ADDRESS> --offset 0 --limit 20
+```
+
+---
+
 ### `transfer_from`
 
 Transfer tokens on behalf of `from` using an existing allowance.
@@ -2922,6 +3027,39 @@ Deducts `amount` from both `from`'s balance and `spender`'s allowance. Emits `bu
 stellar contract invoke --id <TOKEN_ID> --source <SPENDER_KEY> --network testnet \
   -- burn_from --spender <SPENDER_ADDRESS> --from <FROM_ADDRESS> --amount 500
 ```
+
+---
+
+### Token interface generation and CI drift check (TOK-34)
+
+The token contract's machine-readable interface is committed as
+`contracts/token/interface.json`, mirroring the stream contract's committed
+interface. It is generated from the contract's exported functions and must be
+regenerated whenever a public token entry point, parameter, return type or
+error changes.
+
+**Generate / refresh the interface:**
+
+```bash
+# Regenerate the token interface.json from the contract source
+./scripts/generate-interface.sh token
+```
+
+**CI drift check:** CI runs `scripts/check-interface.sh token`, which
+regenerates the interface into a temporary file and fails the build if it
+differs from the committed `contracts/token/interface.json`. This mirrors the
+existing stream-contract check and keeps the committed interface aligned with
+the deployed WASM (BE-15 / OPS-52).
+
+**Local pre-commit check:**
+
+```bash
+./scripts/check-interface.sh token
+```
+
+If the check fails, run the generator above and commit the updated
+`contracts/token/interface.json` alongside the contract change. Do not edit
+`interface.json` by hand — it is a generated artifact.
 
 ---
 
@@ -3224,7 +3362,7 @@ Keep this table in sync with that file (see [CONTRIBUTING.md](../CONTRIBUTING.md
 | E036 | `ERR_IMMUTABLE_STREAM` | Stream is immutable and cannot be cancelled or paused | `cancel_stream`, `cancel_streams_batch`, `pause_stream`, `pause_stream_batch` | Immutable streams (SC-77) can only end by exhausting their deposit; create a non-immutable stream if cancellation is required |
 | E037 | `ERR_INVALID_RATE_SCHEDULE` | Rate schedule is unsorted, contains a past timestamp, or has an out-of-range rate | `create_stream`, `set_rate_schedule` | Pass strictly ascending future timestamps with rates in `1..=1,000,000,000` |
 | E038 | `ERR_INVALID_MILESTONES` | Milestone schedule is empty, unsorted, or has non-monotonic / out-of-range fractions | `create_milestone_vest` | Pass ascending timestamps with cumulative fractions in `0..=10,000` |
-| T001 | `ERR_OVERFLOW` (token) | Token arithmetic overflow | Token `mint`, `mint_to_batch`, `transfer`, `transfer_from` | Use smaller amounts |
+| T001 | `ERR_OVERFLOW` (token) | Token arithmetic overflow | Token `mint`, `mint_to_batch`, `transfer`, `transfer_from`, `increase_allowance` | Use smaller amounts |
 | T002 | `ERR_PAUSED` (token) | Token is paused | Token `transfer`, `transfer_from`, `burn`, `burn_from` | Wait for the admin to call `unpause_token` |
 | T003 | `ERR_BATCH_TOO_LARGE` (token) | More than 50 recipients | Token `mint_to_batch` | Split into batches of at most 50 |
 

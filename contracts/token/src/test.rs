@@ -80,6 +80,122 @@ fn test_transfer_to_muxed_recipient() {
     assert_eq!(to_muxed_id, Some(muxed_id));
 }
 
+// ---------------------------------------------------------------------------
+// TOK-26 – standardized SEP-41 event topics
+// ---------------------------------------------------------------------------
+
+fn last_event(env: &Env) -> (Vec<Val>, Val) {
+    let events = env.events().all();
+    let (_, topics, data) = events.last().unwrap();
+    (topics, data)
+}
+
+#[test]
+fn test_transfer_event_topics_match_sep41() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let user = Address::generate(&env);
+    client.initialize(&admin, &1_000);
+    client.transfer(&admin, &user, &400);
+
+    let (topics, data) = last_event(&env);
+    let expected_topics: Vec<Val> = vec![
+        &env,
+        Symbol::new(&env, "transfer").into_val(&env),
+        admin.clone().into_val(&env),
+        user.clone().into_val(&env),
+    ];
+    assert_eq!(topics, expected_topics);
+    let (amount, to_muxed_id): (i128, Option<u64>) = data.into_val(&env);
+    assert_eq!(amount, 400);
+    assert_eq!(to_muxed_id, None);
+}
+
+#[test]
+fn test_approve_event_topics_match_sep41() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let spender = Address::generate(&env);
+    client.initialize(&admin, &1_000);
+    let exp = env.ledger().sequence() + 100;
+    client.approve(&admin, &spender, &300, &exp);
+
+    let (topics, data) = last_event(&env);
+    let expected_topics: Vec<Val> = vec![
+        &env,
+        Symbol::new(&env, "approve").into_val(&env),
+        admin.clone().into_val(&env),
+        spender.clone().into_val(&env),
+    ];
+    assert_eq!(topics, expected_topics);
+    let (amount, expiration): (i128, u32) = data.into_val(&env);
+    assert_eq!(amount, 300);
+    assert_eq!(expiration, exp);
+}
+
+#[test]
+fn test_mint_event_topics_match_sep41() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let user = Address::generate(&env);
+    client.initialize(&admin, &1_000);
+    client.mint(&admin, &user, &500, &0);
+
+    let (topics, data) = last_event(&env);
+    let expected_topics: Vec<Val> = vec![
+        &env,
+        Symbol::new(&env, "mint").into_val(&env),
+        admin.clone().into_val(&env),
+        user.clone().into_val(&env),
+    ];
+    assert_eq!(topics, expected_topics);
+    let amount: i128 = data.into_val(&env);
+    assert_eq!(amount, 500);
+}
+
+#[test]
+fn test_burn_event_topics_match_sep41() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let user = Address::generate(&env);
+    client.initialize(&admin, &1_000);
+    client.transfer(&admin, &user, &500);
+    client.burn(&user, &200);
+
+    let (topics, data) = last_event(&env);
+    let expected_topics: Vec<Val> = vec![
+        &env,
+        Symbol::new(&env, "burn").into_val(&env),
+        user.clone().into_val(&env),
+    ];
+    assert_eq!(topics, expected_topics);
+    let amount: i128 = data.into_val(&env);
+    assert_eq!(amount, 200);
+}
+
+#[test]
+fn test_burn_from_event_topics_match_sep41() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let user = Address::generate(&env);
+    let spender = Address::generate(&env);
+    client.initialize(&admin, &1_000);
+    client.transfer(&admin, &user, &500);
+    client.approve(&user, &spender, &300, &100);
+    client.burn_from(&spender, &user, &200);
+
+    let (topics, data) = last_event(&env);
+    let expected_topics: Vec<Val> = vec![
+        &env,
+        Symbol::new(&env, "burn").into_val(&env),
+        user.clone().into_val(&env),
+        spender.clone().into_val(&env),
+    ];
+    assert_eq!(topics, expected_topics);
+    let amount: i128 = data.into_val(&env);
+    assert_eq!(amount, 200);
+}
+
 #[test]
 fn test_mint_and_burn() {
     let (env, client) = setup();
@@ -527,6 +643,234 @@ fn test_approve_past_expiration_rejected() {
         client.try_approve(&admin, &spender, &300, &99),
         Err(Ok(TokenError::ExpirationInPast))
     );
+}
+
+// ---------------------------------------------------------------------------
+// TOK-27 – increase_allowance / decrease_allowance
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_increase_allowance_relative_to_current() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let spender = Address::generate(&env);
+    client.initialize(&admin, &1_000);
+    let exp = env.ledger().sequence() + 100;
+    client.approve(&admin, &spender, &100, &exp);
+    client.increase_allowance(&admin, &spender, &50, &exp);
+    assert_eq!(client.allowance(&admin, &spender), (150, exp));
+}
+
+#[test]
+fn test_increase_allowance_from_zero() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let spender = Address::generate(&env);
+    client.initialize(&admin, &1_000);
+    let exp = env.ledger().sequence() + 100;
+    client.increase_allowance(&admin, &spender, &75, &exp);
+    assert_eq!(client.allowance(&admin, &spender), (75, exp));
+}
+
+#[test]
+fn test_increase_allowance_overflow_rejected() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let spender = Address::generate(&env);
+    client.initialize(&admin, &1_000);
+    let exp = env.ledger().sequence() + 100;
+    client.approve(&admin, &spender, &i128::MAX, &exp);
+    assert_eq!(
+        client.try_increase_allowance(&admin, &spender, &1, &exp),
+        Err(Ok(TokenError::ArithmeticOverflow))
+    );
+}
+
+#[test]
+fn test_increase_allowance_past_expiration_rejected() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let spender = Address::generate(&env);
+    client.initialize(&admin, &1_000);
+    env.ledger().with_mut(|l| l.sequence_number = 100);
+    assert_eq!(
+        client.try_increase_allowance(&admin, &spender, &10, &99),
+        Err(Ok(TokenError::ExpirationInPast))
+    );
+}
+
+#[test]
+fn test_increase_allowance_emits_approve_event() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let spender = Address::generate(&env);
+    client.initialize(&admin, &1_000);
+    let exp = env.ledger().sequence() + 100;
+    client.increase_allowance(&admin, &spender, &40, &exp);
+
+    let (topics, data) = last_event(&env);
+    let expected_topics: Vec<Val> = vec![
+        &env,
+        Symbol::new(&env, "approve").into_val(&env),
+        admin.clone().into_val(&env),
+        spender.clone().into_val(&env),
+    ];
+    assert_eq!(topics, expected_topics);
+    let (amount, expiration): (i128, u32) = data.into_val(&env);
+    assert_eq!(amount, 40);
+    assert_eq!(expiration, exp);
+}
+
+#[test]
+fn test_decrease_allowance_relative_to_current() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let spender = Address::generate(&env);
+    client.initialize(&admin, &1_000);
+    let exp = env.ledger().sequence() + 100;
+    client.approve(&admin, &spender, &100, &exp);
+    client.decrease_allowance(&admin, &spender, &40, &exp);
+    assert_eq!(client.allowance(&admin, &spender), (60, exp));
+}
+
+#[test]
+fn test_decrease_allowance_underflow_rejected() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let spender = Address::generate(&env);
+    client.initialize(&admin, &1_000);
+    let exp = env.ledger().sequence() + 100;
+    client.approve(&admin, &spender, &10, &exp);
+    assert_eq!(
+        client.try_decrease_allowance(&admin, &spender, &11, &exp),
+        Err(Ok(TokenError::AllowanceExceeded))
+    );
+}
+
+#[test]
+fn test_decrease_allowance_to_zero_revokes() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let spender = Address::generate(&env);
+    client.initialize(&admin, &1_000);
+    let exp = env.ledger().sequence() + 100;
+    client.approve(&admin, &spender, &100, &exp);
+    client.decrease_allowance(&admin, &spender, &100, &exp);
+    assert_eq!(client.allowance(&admin, &spender), (0, exp));
+}
+
+#[test]
+fn test_decrease_allowance_past_expiration_rejected() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let spender = Address::generate(&env);
+    client.initialize(&admin, &1_000);
+    env.ledger().with_mut(|l| l.sequence_number = 100);
+    assert_eq!(
+        client.try_decrease_allowance(&admin, &spender, &10, &99),
+        Err(Ok(TokenError::ExpirationInPast))
+    );
+}
+
+#[test]
+fn test_decrease_allowance_emits_approve_event() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let spender = Address::generate(&env);
+    client.initialize(&admin, &1_000);
+    let exp = env.ledger().sequence() + 100;
+    client.approve(&admin, &spender, &100, &exp);
+    client.decrease_allowance(&admin, &spender, &25, &exp);
+
+    let (topics, data) = last_event(&env);
+    let expected_topics: Vec<Val> = vec![
+        &env,
+        Symbol::new(&env, "approve").into_val(&env),
+        admin.clone().into_val(&env),
+        spender.clone().into_val(&env),
+    ];
+    assert_eq!(topics, expected_topics);
+    let (amount, expiration): (i128, u32) = data.into_val(&env);
+    assert_eq!(amount, 75);
+    assert_eq!(expiration, exp);
+}
+
+// ---------------------------------------------------------------------------
+// TOK-28 – allowance enumeration query
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_allowances_returns_active_pairs() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    client.initialize(&admin, &1_000);
+    let exp = env.ledger().sequence() + 100;
+    client.approve(&admin, &s1, &100, &exp);
+    client.approve(&admin, &s2, &200, &exp);
+
+    let entries = client.allowances(&admin, &0, &10);
+    assert_eq!(entries.len(), 2);
+    let mut total = 0i128;
+    for entry in entries.iter() {
+        assert_eq!(entry.expiration, exp);
+        total += entry.amount;
+    }
+    assert_eq!(total, 300);
+}
+
+#[test]
+fn test_allowances_filters_expired() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    client.initialize(&admin, &1_000);
+    let short = env.ledger().sequence() + 5;
+    let long = env.ledger().sequence() + 100;
+    client.approve(&admin, &s1, &100, &short);
+    client.approve(&admin, &s2, &200, &long);
+    env.ledger().with_mut(|l| l.sequence_number = short + 1);
+
+    let entries = client.allowances(&admin, &0, &10);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries.get(0).unwrap().spender, s2);
+    assert_eq!(entries.get(0).unwrap().amount, 200);
+}
+
+#[test]
+fn test_allowances_pagination_bounds() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    client.initialize(&admin, &1_000);
+    let exp = env.ledger().sequence() + 100;
+    for _ in 0..5 {
+        client.approve(&admin, &Address::generate(&env), &10, &exp);
+    }
+
+    let page = client.allowances(&admin, &0, &2);
+    assert_eq!(page.len(), 2);
+    let rest = client.allowances(&admin, &2, &10);
+    assert_eq!(rest.len(), 3);
+    // Offset past the end yields an empty page.
+    assert_eq!(client.allowances(&admin, &10, &10).len(), 0);
+    // Limit is bounded.
+    assert!(client.allowances(&admin, &0, &1_000).len() <= 5);
+}
+
+#[test]
+fn test_allowances_is_read_only() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let spender = Address::generate(&env);
+    client.initialize(&admin, &1_000);
+    let exp = env.ledger().sequence() + 100;
+    client.approve(&admin, &spender, &100, &exp);
+    let before = client.allowance(&admin, &spender);
+    let _ = client.allowances(&admin, &0, &10);
+    assert_eq!(client.allowance(&admin, &spender), before);
+    assert_eq!(client.total_supply(), 1_000);
 }
 
 // Requires a release WASM build of the token contract:
