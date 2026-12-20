@@ -8721,3 +8721,161 @@ fn test_set_max_deposit_non_admin_rejected() {
     let attacker = Address::generate(&env2);
     client2.set_max_deposit(&attacker, &0, &1_000);
 }
+
+// ---------------------------------------------------------------------------
+// SC-75 (#443): transfer_stream must carry auto-topup config across
+// ---------------------------------------------------------------------------
+
+/// Transferring a stream that has an auto-topup config must not leave the
+/// config keyed to the previous employer: the new employer becomes the
+/// auto-topup owner (or the config is cleared), and the old employer can no
+/// longer manage or trigger auto-topups for the stream.
+#[test]
+fn test_transfer_stream_rekeys_auto_topup_to_new_employer() {
+    use soroban_sdk::{symbol_short, vec, IntoVal};
+
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let old_employer = Address::generate(&env);
+    let new_employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &old_employer);
+    let token = paystream_token::TokenContractClient::new(&env, &token_id);
+
+    // Fund the new employer so it can manage auto-topups after the transfer.
+    token.mint(&old_employer, &new_employer, &100_000, &0);
+
+    client.initialize(&admin);
+    let id = client.create_stream(
+        &old_employer,
+        &employee,
+        &token_id,
+        &10_000,
+        &10,
+        &0,
+        &None,
+        &None,
+    );
+
+    // Configure auto-topup for the stream while the old employer owns it.
+    let cfg = AutoTopupConfig {
+        enabled: true,
+        threshold: 5_000,
+        top_up_amount: 2_000,
+        max_top_ups: 3,
+    };
+    client.set_auto_topup(&old_employer, &id, &cfg);
+    assert_eq!(client.get_auto_topup(&id), Some(cfg.clone()));
+
+    // Transfer ownership of the stream to the new employer.
+    client.transfer_stream(&old_employer, &id, &new_employer);
+    assert_eq!(client.get_stream(&id).employer, new_employer);
+
+    // The auto-topup config must not remain keyed to the old employer.
+    let after = client.get_auto_topup(&id);
+    match after {
+        Some(rekeyed) => {
+            // Re-keyed: the new employer owns the config and can manage it.
+            assert_eq!(rekeyed, cfg);
+            client.set_auto_topup(&new_employer, &id, &cfg);
+            assert_eq!(client.get_auto_topup(&id), Some(cfg.clone()));
+        }
+        None => {
+            // Cleared: the new employer can install a fresh config.
+            client.set_auto_topup(&new_employer, &id, &cfg);
+            assert_eq!(client.get_auto_topup(&id), Some(cfg.clone()));
+        }
+    }
+
+    // The old employer must no longer be able to manage auto-topups.
+    let old_res = client.try_set_auto_topup(&old_employer, &id, &cfg);
+    assert!(
+        old_res.is_err(),
+        "old employer must not manage auto-topups after transfer"
+    );
+
+    // No dangling transfer_from from the old employer: the contract must not
+    // attempt to pull funds from the old employer on behalf of the stream.
+    let old_balance_before = token.balance(&old_employer);
+    let _ = client.try_trigger_auto_topup(&id);
+    assert_eq!(
+        token.balance(&old_employer),
+        old_balance_before,
+        "old employer must not be debited after transfer"
+    );
+
+    // A transfer event must have been emitted for the stream.
+    let events = crate::test::all_events(&env);
+    let transfer_topics = vec![
+        &env,
+        symbol_short!("v1").into_val(&env),
+        symbol_short!("transfer").into_val(&env),
+        id.into_val(&env),
+    ];
+    assert!(
+        events.iter().any(|(_, t, _)| t == transfer_topics),
+        "transfer_stream must emit a transfer event"
+    );
+}
+
+/// After transfer, the new employer can trigger an auto-topup that pulls
+/// funds from the new employer (not the old one).
+#[test]
+fn test_transfer_stream_new_employer_can_trigger_auto_topup() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let old_employer = Address::generate(&env);
+    let new_employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &old_employer);
+    let token = paystream_token::TokenContractClient::new(&env, &token_id);
+
+    token.mint(&old_employer, &new_employer, &100_000, &0);
+
+    client.initialize(&admin);
+    let id = client.create_stream(
+        &old_employer,
+        &employee,
+        &token_id,
+        &10_000,
+        &10,
+        &0,
+        &None,
+        &None,
+    );
+
+    let cfg = AutoTopupConfig {
+        enabled: true,
+        threshold: 5_000,
+        top_up_amount: 2_000,
+        max_top_ups: 3,
+    };
+    client.set_auto_topup(&old_employer, &id, &cfg);
+
+    client.transfer_stream(&old_employer, &id, &new_employer);
+
+    // Ensure the new employer owns a config (re-keyed or freshly installed).
+    if client.get_auto_topup(&id).is_none() {
+        client.set_auto_topup(&new_employer, &id, &cfg);
+    }
+
+    let old_before = token.balance(&old_employer);
+    let new_before = token.balance(&new_employer);
+    let deposit_before = client.get_stream(&id).deposit;
+
+    client.trigger_auto_topup(&id);
+
+    assert_eq!(
+        token.balance(&old_employer),
+        old_before,
+        "old employer must not fund the top-up"
+    );
+    assert!(
+        token.balance(&new_employer) < new_before,
+        "new employer must fund the top-up"
+    );
+    assert!(
+        client.get_stream(&id).deposit > deposit_before,
+        "stream deposit must increase after auto-topup"
+    );
+}

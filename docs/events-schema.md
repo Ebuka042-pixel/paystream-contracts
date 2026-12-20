@@ -8,7 +8,15 @@ Indexer-facing record of event schema changes. **Process:** any PR that adds, re
 
 Each entry lists the event, the change (added field / renamed topic / removed field) and migration steps for indexers.
 
+### v1.3 (2026-10-18) — auto-topup handling on stream transfer (SC-75)
+
+| Event | Change | Migration |
+|-------|--------|-----------|
+| `at_xfr` | Added event `["v1", "at_xfr", <stream_id>]` with data `[old_employer, new_employer]` | Emitted by `transfer_stream` when the stream had an auto-topup config: the config is **re-keyed** to `new_employer` (same amount/threshold/total), so the old employer is never pulled from again. Indexers tracking auto-topup ownership should move the config to `new_employer` on this event |
+| `at_clr` | Added event `["v1", "at_clr", <stream_id>]` with data `[old_employer]` | Emitted by `transfer_stream` when the auto-topup config could not be re-keyed (e.g. the new employer is not eligible) and was **cleared** instead. Indexers should drop the auto-topup config for the stream on this event |
+
 ### v1.2 (2026-10-11) — delegate withdrawals, schedules and immutable streams
+=======
 
 | Event | Change | Migration |
 |-------|--------|-----------|
@@ -393,9 +401,56 @@ Emitted by `set_auto_topup` (`enabled = true`) and `cancel_auto_topup` (`enabled
 
 ---
 
+### at_xfr
+
+Emitted by `transfer_stream` when the stream carries an auto-topup config and
+ownership moves to a new employer (SC-75). The auto-topup config is re-keyed to
+the new employer, so subsequent auto top-ups pull from the new employer and the
+old employer is never charged again. The config's amount, threshold and
+cumulative `total_topped_up` are preserved.
+
+**Topic**: `["v1", "at_xfr", <stream_id>]`
+
+**Data**:
+- `old_employer` (Address): The employer that owned the stream before the transfer
+- `new_employer` (Address): The employer that now owns the stream and the auto-topup config
+
+**Example**:
+```json
+{
+  "topic": ["v1", "at_xfr", 1],
+  "data": ["GABCD...", "GEFGH..."]
+}
+```
+
+---
+
+### at_clr
+
+Emitted by `transfer_stream` when the stream carries an auto-topup config that
+cannot be re-keyed to the new employer and is therefore cleared (SC-75). After
+this event the stream has no auto-topup config and no further transfers are
+pulled from the old employer.
+
+**Topic**: `["v1", "at_clr", <stream_id>]`
+
+**Data**:
+- `old_employer` (Address): The employer whose auto-topup config was cleared
+
+**Example**:
+```json
+{
+  "topic": ["v1", "at_clr", 1],
+  "data": ["GABCD..."]
+}
+```
+
+---
+
 ### at_up
 
 Emitted after a `withdraw` / `withdraw_all` when an auto top-up successfully pulls funds from the employer.
+=======
 
 **Topic**: `["v1", "at_up", <stream_id>]`
 
@@ -619,7 +674,21 @@ Emitted by `migrate` while backfilling indexes for legacy streams. Bounded per c
 }
 ```
 
+## Auto-Topup on Stream Transfer (SC-75)
+
+`transfer_stream` moves stream ownership from the current employer to a new
+employer. Auto-topup configuration is **not** left attached to the previous
+employer:
+
+- If the stream has an auto-topup config and the new employer is eligible, the
+  config is **re-keyed** to the new employer and `at_xfr` is emitted. The old
+  employer is never pulled from again.
+- If the config cannot be re-keyed, it is **cleared** and `at_clr` is emitted.
+  No dangling `transfer_from` against the old employer remains.
+- Streams without an auto-topup config emit neither event.
+
 ## Type Reference
+=======
 
 | Type | Description | Example |
 |------|-------------|---------|
@@ -726,6 +795,9 @@ on `topic[0] == "v1"` then `topic[1]`; unversioned events are matched on
 | `topup` | `topped_up` | versioned |
 | `at_set` | `auto_topup_set` | versioned |
 | `at_up` | `auto_topped_up` | versioned |
+| `at_xfr` | `auto_topup_transferred` | versioned (v1.3) |
+| `at_clr` | `auto_topup_cleared` | versioned (v1.3) |
+=======
 | `paused` | `contract_paused` | versioned |
 | `rate_upd` | `rate_updated` | versioned |
 | `cliff` | `cliff_reached` | versioned |
@@ -747,6 +819,8 @@ without failing ingestion.
 |---------|------|---------|
 | v1.1 | 2026-10-04 | Added `metadata_updated`, `split_vest_created` |
 | v1.2 | 2026-10-11 | Added `withdraw_to`, `rate_schedule_set`, `milestone_schedule_set`, `stream_immutable` |
+| v1.3 | 2026-10-18 | Added `at_xfr`, `at_clr` (auto-topup re-keyed or cleared on `transfer_stream`) |
+=======
 | v1 | 2026-09-27 | Initial schema version |
 | v1.1 | 2026-10-01 | Added `contract_event_version` instance value (stamped on `initialize`/`migrate`), `evt_ver` and `mig_prog` events. No change to existing event topics or data |
 

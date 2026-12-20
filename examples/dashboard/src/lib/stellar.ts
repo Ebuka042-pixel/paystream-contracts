@@ -118,12 +118,39 @@ export interface Stream {
   stream_type?: string;
 }
 
+/** One beneficiary of a split stream, with their basis-point share (of 10_000). */
+export interface SplitBeneficiary {
+  address: string;
+  basis_points: number;
+}
+
 /** A stream enriched with client-side values for the dashboard tables. */
 export interface StreamRow extends Stream {
   status_label: StreamStatus;
   type_label: StreamType;
   claimable: bigint;
   remaining: bigint;
+  /**
+   * Present only for split streams: every beneficiary with their basis-point
+   * share. Undefined for regular (single-beneficiary) streams.
+   */
+  split_beneficiaries?: SplitBeneficiary[];
+}
+
+/** Total basis points used for split shares (100%). */
+export const SPLIT_BPS_DENOMINATOR = 10_000n;
+
+/**
+ * Compute a beneficiary's share of a claimable amount using the same integer
+ * math as the on-chain split logic: floor(claimable * basis_points / 10_000).
+ */
+export function beneficiaryClaimableShare(
+  claimable: bigint,
+  basisPoints: number | bigint,
+): bigint {
+  const bps = BigInt(basisPoints);
+  if (bps <= 0n || claimable <= 0n) return 0n;
+  return (claimable * bps) / SPLIT_BPS_DENOMINATOR;
 }
 
 // The ScVal for a unit enum variant decodes to its name (e.g. "Active"); fall
@@ -223,6 +250,52 @@ export async function loadEmployeeStreams(employee: string): Promise<StreamRow[]
   return hydrate(employee, ids);
 }
 
+/**
+ * Fetch the beneficiaries of a split stream (address + basis points).
+ * Returns an empty array when the stream is not a split stream or the
+ * contract has no split configuration for it.
+ */
+export async function loadSplitBeneficiaries(
+  source: string,
+  streamId: bigint,
+): Promise<SplitBeneficiary[]> {
+  let raw: unknown;
+  try {
+    raw = await read(source, "get_split_beneficiaries", u64(streamId));
+  } catch {
+    // Contract has no split beneficiary entrypoint / no split config.
+    return [];
+  }
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((entry): SplitBeneficiary | null => {
+      if (Array.isArray(entry)) {
+        const [address, bps] = entry as [unknown, unknown];
+        if (typeof address !== "string") return null;
+        return { address, basis_points: Number(bps ?? 0) };
+      }
+      if (entry && typeof entry === "object") {
+        const obj = entry as Record<string, unknown>;
+        const address = (obj.address ?? obj.beneficiary ?? obj.employee) as unknown;
+        const bps = (obj.basis_points ?? obj.bps ?? obj.share) as unknown;
+        if (typeof address !== "string") return null;
+        return { address, basis_points: Number(bps ?? 0) };
+      }
+      return null;
+    })
+    .filter((b): b is SplitBeneficiary => b !== null);
+}
+
+// A stream is treated as a split stream when the contract reports more than
+// one beneficiary for it.
+async function loadSplitForStream(
+  source: string,
+  streamId: bigint,
+): Promise<SplitBeneficiary[] | undefined> {
+  const beneficiaries = await loadSplitBeneficiaries(source, streamId);
+  return beneficiaries.length > 1 ? beneficiaries : undefined;
+}
+
 // Shared read path: get_streams_batch (chunks of 50) + claimable_batch, then
 // derive remaining = deposit − withdrawn − claimable per the data model.
 async function hydrate(source: string, ids: bigint[]): Promise<StreamRow[]> {
@@ -239,16 +312,21 @@ async function hydrate(source: string, ids: bigint[]): Promise<StreamRow[]> {
       "claimable_batch",
       scVec(chunk.map((id) => u64(id))),
     )) as bigint[];
+    const splits = await Promise.all(
+      chunk.map((id) => loadSplitForStream(source, id)),
+    );
     streams.forEach((s, j) => {
       const status_label = normalizeStatus(s.status);
       const type_label = normalizeType(s.stream_type);
       const claimable = status_label === "Active" ? claimables[j] : 0n;
+      const split_beneficiaries = splits[j];
       rows.push({
         ...s,
         status_label,
         type_label,
         claimable,
         remaining: s.deposit - s.withdrawn - claimable,
+        ...(split_beneficiaries ? { split_beneficiaries } : {}),
       });
     });
   }
@@ -327,7 +405,12 @@ export function burnRate(streams: StreamRow[]): bigint {
     .reduce((sum, s) => sum + s.rate_per_second, 0n);
 }
 
-/** Withdraw a single stream's claimable amount (employee signs). */
+/**
+ * Withdraw a single stream's claimable amount (beneficiary signs).
+ * For split streams the contract distributes the claimable amount across
+ * beneficiaries according to their basis-point shares, so this always calls
+ * the on-chain `withdraw` entrypoint rather than splitting client-side.
+ */
 export const withdraw = (employee: string, streamId: bigint) =>
   invoke("withdraw", addr(employee), u64(streamId));
 

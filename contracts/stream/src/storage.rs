@@ -325,6 +325,62 @@ pub fn is_stream_immutable(env: &Env, stream_id: u64) -> bool {
     immutable.unwrap_or(false)
 }
 
+/// Re-keys the auto-topup configuration for `stream_id` from the previous
+/// employer to `new_employer`.
+///
+/// The `AutoTopup(stream_id)` entry is keyed by stream ID, but the config
+/// itself records the employer whose funds are pulled. After a transfer of
+/// ownership the config must point at the new employer so that no dangling
+/// `transfer_from` is left against the prior employer. Returns `true` when a
+/// config existed and was re-keyed, `false` when there was nothing to move.
+pub fn move_auto_topup(env: &Env, stream_id: u64, new_employer: &Address) -> bool {
+    let key = crate::DataKey::AutoTopup(stream_id);
+    let existing: Option<crate::AutoTopupConfig> = env.storage().persistent().get(&key);
+    match existing {
+        Some(mut config) => {
+            config.employer = new_employer.clone();
+            env.storage().persistent().set(&key, &config);
+            env.storage().persistent().extend_ttl(
+                &key,
+                crate::PERSISTENT_TTL_THRESHOLD,
+                crate::PERSISTENT_TTL_EXTEND_TO,
+            );
+            true
+        }
+        None => false,
+    }
+}
+
+/// Removes the auto-topup configuration for `stream_id`, if any.
+///
+/// Used when a stream's ownership moves and the new employer should not
+/// inherit the prior employer's auto-topup settings. Returns `true` when an
+/// entry was removed.
+pub fn clear_auto_topup(env: &Env, stream_id: u64) -> bool {
+    let key = crate::DataKey::AutoTopup(stream_id);
+    if env.storage().persistent().has(&key) {
+        env.storage().persistent().remove(&key);
+        true
+    } else {
+        false
+    }
+}
+
+/// Returns the auto-topup configuration stored for `stream_id`, if any,
+/// refreshing the entry's TTL when present.
+pub fn get_auto_topup(env: &Env, stream_id: u64) -> Option<crate::AutoTopupConfig> {
+    let key = crate::DataKey::AutoTopup(stream_id);
+    let config: Option<crate::AutoTopupConfig> = env.storage().persistent().get(&key);
+    if config.is_some() {
+        env.storage().persistent().extend_ttl(
+            &key,
+            crate::PERSISTENT_TTL_THRESHOLD,
+            crate::PERSISTENT_TTL_EXTEND_TO,
+        );
+    }
+    config
+}
+
 /// Persists a milestone vesting schedule of `(timestamp, fraction_bps)` entries.
 ///
 /// Fractions are expressed in basis points (10_000 = 100%). The schedule is

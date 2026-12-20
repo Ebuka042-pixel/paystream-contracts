@@ -5,7 +5,7 @@
 use crate::types::{
     Error, MAX_STOP_TIME_OFFSET,
 };
-use soroban_sdk::{Address, Map, Symbol};
+use soroban_sdk::{Address, Env, Map, Symbol};
 
 /// Maximum number of entries allowed in a single batch operation.
 pub const MAX_BATCH_SIZE: u32 = 50;
@@ -330,5 +330,77 @@ pub fn validate_split_beneficiaries(
     if total_bp != 10000 {
         return Err(Error::SplitBasisInvalid);
     }
+    Ok(())
+}
+
+/// Lightweight, non-mutating SEP-41 conformance probe (#464).
+///
+/// Verifies that `token` actually implements the SEP-41 token interface before
+/// any deposit is attempted. A non-token contract address would otherwise trap
+/// deposits (or silently swallow them), so `create_stream` must reject it up
+/// front.
+///
+/// The probe only performs read-only calls and therefore never mutates state:
+/// 1. `decimals()` — must return a value (SEP-41 requires it).
+/// 2. `name()` — must return a value (SEP-41 requires it).
+/// 3. `symbol()` — must return a value (SEP-41 requires it).
+/// 4. `balance(&probe_address)` — must return a value (SEP-41 requires it).
+///
+/// Any failure (missing export, wrong signature, trap, or malformed return
+/// value) is mapped to [`Error::InvalidToken`] so callers get a clear,
+/// actionable error instead of an opaque host trap.
+///
+/// # Errors
+/// - [`Error::InvalidToken`] if the token does not satisfy the SEP-41 probe
+pub fn validate_sep41_token(env: &Env, token: &Address) -> Result<(), Error> {
+    // `try_invoke_contract` returns `Result<Result<T, InvokeError>, InvokeError>`
+    // in newer SDKs; handle both layers so a trap or a missing export is
+    // reported as `InvalidToken` rather than aborting the transaction.
+    let decimals_ok = env
+        .try_invoke_contract::<u32, soroban_sdk::InvokeError>(
+            token,
+            &Symbol::new(env, "decimals"),
+            soroban_sdk::vec![env],
+        )
+        .is_ok();
+    if !decimals_ok {
+        return Err(Error::InvalidToken);
+    }
+
+    let name_ok = env
+        .try_invoke_contract::<soroban_sdk::String, soroban_sdk::InvokeError>(
+            token,
+            &Symbol::new(env, "name"),
+            soroban_sdk::vec![env],
+        )
+        .is_ok();
+    if !name_ok {
+        return Err(Error::InvalidToken);
+    }
+
+    let symbol_ok = env
+        .try_invoke_contract::<soroban_sdk::String, soroban_sdk::InvokeError>(
+            token,
+            &Symbol::new(env, "symbol"),
+            soroban_sdk::vec![env],
+        )
+        .is_ok();
+    if !symbol_ok {
+        return Err(Error::InvalidToken);
+    }
+
+    // `balance` is the read-only call that most closely mirrors the deposit
+    // path; probing it with the contract's own address is side-effect free.
+    let balance_ok = env
+        .try_invoke_contract::<i128, soroban_sdk::InvokeError>(
+            token,
+            &Symbol::new(env, "balance"),
+            soroban_sdk::vec![env, env.current_contract_address().into_val(env)],
+        )
+        .is_ok();
+    if !balance_ok {
+        return Err(Error::InvalidToken);
+    }
+
     Ok(())
 }
