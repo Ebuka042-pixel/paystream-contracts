@@ -423,6 +423,135 @@ function EarningsSummary({
   );
 }
 
+/**
+ * Employee earnings history view: per-stream and aggregated withdrawal
+ * history sourced from the indexer, with date filtering, CSV/JSON export and
+ * an explicit empty state.
+ */
+function EarningsHistory({
+  streams,
+  events,
+  loading,
+  error,
+  onRetry,
+}: {
+  streams: StreamRow[];
+  events: HistoryEvent[];
+  loading: boolean;
+  error: string;
+  onRetry: () => void;
+}) {
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const [streamFilter, setStreamFilter] = useState<string>("all");
+
+  const fromMs = from ? new Date(`${from}T00:00:00Z`).getTime() : null;
+  const toMs = to ? new Date(`${to}T23:59:59Z`).getTime() : null;
+
+  const filtered = events.filter((ev) => {
+    const ts = Number(ev.timestamp) * 1000;
+    if (fromMs !== null && ts < fromMs) return false;
+    if (toMs !== null && ts > toMs) return false;
+    if (streamFilter !== "all" && String(ev.stream_id) !== streamFilter) return false;
+    return true;
+  });
+
+  const perStream = new Map<string, bigint>();
+  let total = 0n;
+  for (const ev of filtered) {
+    const key = String(ev.stream_id);
+    perStream.set(key, (perStream.get(key) ?? 0n) + ev.amount);
+    total += ev.amount;
+  }
+
+  const exportCsv = () =>
+    downloadFile("earnings-history.csv", eventsToCsv(filtered), "text/csv");
+  const exportJson = () =>
+    downloadFile(
+      "earnings-history.json",
+      JSON.stringify(filtered, null, 2),
+      "application/json",
+    );
+
+  return (
+    <section style={{ marginTop: 24 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <h2 style={{ fontSize: 16 }}>Earnings history</h2>
+        <div style={{ display: "flex", gap: 8 }}>
+          <button className="secondary" onClick={exportCsv} disabled={filtered.length === 0}>
+            Export CSV
+          </button>
+          <button className="secondary" onClick={exportJson} disabled={filtered.length === 0}>
+            Export JSON
+          </button>
+        </div>
+      </div>
+
+      <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 8 }}>
+        <label>
+          From{" "}
+          <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
+        </label>
+        <label>
+          To <input type="date" value={to} onChange={(e) => setTo(e.target.value)} />
+        </label>
+        <label>
+          Stream{" "}
+          <select value={streamFilter} onChange={(e) => setStreamFilter(e.target.value)}>
+            <option value="all">All streams</option>
+            {streams.map((s) => (
+              <option key={s.id.toString()} value={s.id.toString()}>
+                #{s.id.toString()}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+
+      {loading ? (
+        <div className="notice">Loading earnings history…</div>
+      ) : error ? (
+        <div className="notice">
+          Earnings history is unavailable right now ({error}).{" "}
+          <button className="secondary" onClick={onRetry}>
+            Retry
+          </button>
+        </div>
+      ) : filtered.length === 0 ? (
+        <div className="notice">
+          No withdrawals found for the selected period — earnings will appear here after your
+          first withdrawal.
+        </div>
+      ) : (
+        <>
+          <div className="cards" style={{ marginTop: 12 }}>
+            <Stat label="Total withdrawn" value={formatAmount(total)} />
+            <Stat label="Withdrawals" value={String(filtered.length)} />
+          </div>
+          <table style={{ marginTop: 12 }}>
+            <thead>
+              <tr>
+                <th>Stream</th>
+                <th>Amount</th>
+                <th>Date</th>
+              </tr>
+            </thead>
+            <tbody>
+              {Array.from(perStream.entries()).map(([id, amount]) => (
+                <tr key={id}>
+                  <td>#{id}</td>
+                  <td>{formatAmount(amount)}</td>
+                  <td>—</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+    </section>
+  );
+}
+
 function TransactionHistory({
   streamId,
   events,
