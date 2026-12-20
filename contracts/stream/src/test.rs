@@ -6077,6 +6077,35 @@ fn test_transfer_stream_happy_path() {
     assert!(client.streams_by_employer(&new_employer).contains(id));
 }
 
+/// SC-76: transfer_stream updates the EmployerStreams index for the old and
+/// new employer while leaving the token and timestamp indexes unchanged.
+#[test]
+fn test_transfer_stream_index_updates() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let new_employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    let id = client.create_stream(&employer, &employee, &token_id, &10_000, &10, &0, &None, &None);
+
+    // Snapshot the token and timestamp indexes before the transfer.
+    let token_index_before = client.get_streams_by_token(&token_id);
+    let timestamp_index_before = client.get_streams_by_timestamp();
+
+    client.transfer_stream(&employer, &id, &new_employer);
+
+    // Old employer no longer lists the stream; new employer does.
+    assert!(!client.streams_by_employer(&employer).contains(id));
+    assert!(client.streams_by_employer(&new_employer).contains(id));
+
+    // Token and timestamp indexes are unchanged by the transfer.
+    assert_eq!(client.get_streams_by_token(&token_id), token_index_before);
+    assert_eq!(client.get_streams_by_timestamp(), timestamp_index_before);
+}
+
 /// Transfer works on a Paused stream.
 #[test]
 fn test_transfer_stream_paused_succeeds() {
