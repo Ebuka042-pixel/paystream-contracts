@@ -2575,6 +2575,94 @@ fn test_withdraw_all_caps_at_batch_limit_and_reports_remaining() {
     assert_eq!(remaining3, 0);
 }
 
+/// SC-58 / TEST-42: withdraw_all over 50+ streams with mixed statuses.
+/// Eligible (Active) streams are withdrawn; Cancelled and Paused streams are
+/// skipped, and the batch cap still bounds the work per call.
+#[test]
+fn test_withdraw_all_mixed_status_over_50_streams() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    client.set_min_deposit(&admin, &0, &100);
+
+    // 60 streams: every third is cancelled, every third (offset 1) is paused,
+    // the rest stay Active. All have rate 1/s.
+    let mut active_ids = soroban_sdk::Vec::new(&env);
+    let mut cancelled_ids = soroban_sdk::Vec::new(&env);
+    let mut paused_ids = soroban_sdk::Vec::new(&env);
+    for i in 0..60u32 {
+        let id = client.create_stream(
+            &employer,
+            &employee,
+            &token_id,
+            &10_000,
+            &1,
+            &0,
+            &None,
+            &None,
+        );
+        if i % 3 == 0 {
+            cancelled_ids.push_back(id);
+        } else if i % 3 == 1 {
+            paused_ids.push_back(id);
+        } else {
+            active_ids.push_back(id);
+        }
+    }
+
+    env.ledger().with_mut(|l| l.timestamp += 50);
+
+    // Cancel and pause after 50s of accrual so those streams hold claimable
+    // tokens that must NOT be paid out by withdraw_all.
+    for id in cancelled_ids.iter() {
+        client.cancel_stream(&employer, &id);
+    }
+    for id in paused_ids.iter() {
+        client.pause_stream(&employer, &id, &None);
+    }
+
+    env.ledger().with_mut(|l| l.timestamp += 50);
+
+    // Drain in batches until nothing remains.
+    let mut total_withdrawn = 0u32;
+    let mut rounds = 0u32;
+    loop {
+        let (amounts, remaining) = client.withdraw_all(&employee);
+        assert!(amounts.len() <= 50, "batch cap must be respected");
+        for amount in amounts.iter() {
+            assert_eq!(amount, 100, "each active stream yields 100s * 1/s");
+        }
+        total_withdrawn += amounts.len();
+        rounds += 1;
+        if remaining == 0 {
+            break;
+        }
+        assert!(rounds < 10, "withdraw_all must converge");
+    }
+
+    // 20 active streams (i % 3 == 2) are eligible; 40 are skipped.
+    assert_eq!(active_ids.len(), 20);
+    assert_eq!(total_withdrawn, 20, "only active streams are withdrawn");
+
+    for id in active_ids.iter() {
+        let s = client.get_stream(&id);
+        assert_eq!(s.withdrawn, 100, "active stream must be fully withdrawn");
+        assert_eq!(client.claimable(&id), 0);
+    }
+    for id in cancelled_ids.iter() {
+        let s = client.get_stream(&id);
+        assert_eq!(s.withdrawn, 0, "cancelled stream must be skipped");
+    }
+    for id in paused_ids.iter() {
+        let s = client.get_stream(&id);
+        assert_eq!(s.withdrawn, 0, "paused stream must be skipped");
+    }
+}
+
 /// Partial claimable: some streams have tokens, some do not (e.g. one was
 /// just created with no elapsed time).
 #[test]
