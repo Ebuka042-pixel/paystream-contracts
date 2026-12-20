@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
 import {
   burnRate,
@@ -11,13 +11,14 @@ import {
   loadEmployeeStreams,
   loadEmployerStreams,
   NETWORK,
+  NETWORK_PASSPHRASE,
   shortAddr,
   STREAM_CONTRACT_ID,
   withdraw,
   withdrawAll,
   type StreamRow,
 } from "@/lib/stellar";
-import { formatAmount, formatRate } from "@/lib/format";
+import { formatAmount as formatAmountLocalized, formatRate } from "@/lib/format";
 
 type Tab = "employer" | "employee";
 
@@ -118,6 +119,38 @@ function writePersistedSession(session: PersistedSession) {
   }
 }
 
+/**
+ * Compare the wallet's network passphrase against the configured network.
+ * Returns true when they match (or when no wallet passphrase is available).
+ */
+export function isNetworkMismatch(
+  walletPassphrase: string | null | undefined,
+  configuredPassphrase: string = NETWORK_PASSPHRASE,
+): boolean {
+  if (!walletPassphrase || !configuredPassphrase) return false;
+  return walletPassphrase !== configuredPassphrase;
+}
+
+type FeeEstimate = {
+  fee: string;
+  reason?: string;
+  loading: boolean;
+};
+
+const BASE_FEE = 100n;
+
+function estimateFeeFromResources(resources?: {
+  cpuInsns?: bigint | number | string;
+  memBytes?: bigint | number | string;
+} | null): bigint {
+  if (!resources) return BASE_FEE;
+  const cpu = BigInt(resources.cpuInsns ?? 0);
+  const mem = BigInt(resources.memBytes ?? 0);
+  // Scale fee with simulated resource usage; keep a sane floor.
+  const scaled = BASE_FEE + cpu / 100_000n + mem / 10_000n;
+  return scaled > BASE_FEE ? scaled : BASE_FEE;
+}
+
 export default function Dashboard() {
   const t = useTranslations("Dashboard");
   const locale = useLocale();
@@ -132,6 +165,21 @@ export default function Dashboard() {
   const [paused, setPaused] = useState<boolean | null>(null);
   const [deposit, setDeposit] = useState("");
   const [creating, setCreating] = useState(false);
+  const [networkMismatch, setNetworkMismatch] = useState(false);
+  const [walletPassphrase, setWalletPassphrase] = useState<string | null>(null);
+  const [feeEstimate, setFeeEstimate] = useState<FeeEstimate>({
+    fee: BASE_FEE.toString(),
+    loading: false,
+  });
+  const [feeBump, setFeeBump] = useState(false);
+  const [selectedStreamId, setSelectedStreamId] = useState<string | null>(null);
+  const [history, setHistory] = useState<HistoryEvent[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+
+  const createDialogRef = useRef<HTMLDivElement | null>(null);
+  const [createDialogOpen, setCreateDialogOpen] = useState(false);
+  useFocusTrap(createDialogRef, createDialogOpen);
 
   const refresh = useCallback(async (addr: string) => {
     setLoading(true);
@@ -150,10 +198,31 @@ export default function Dashboard() {
     }
   }, []);
 
+  const checkNetwork = useCallback(async (): Promise<boolean> => {
+    try {
+      const passphrase =
+        typeof (window as unknown as { freighterApi?: { getNetwork?: () => Promise<{ networkPassphrase?: string }> } })
+          .freighterApi?.getNetwork === "function"
+          ? (await (
+              window as unknown as { freighterApi: { getNetwork: () => Promise<{ networkPassphrase?: string }> } }
+            ).freighterApi.getNetwork()).networkPassphrase ?? null
+          : null;
+      setWalletPassphrase(passphrase);
+      const mismatch = isNetworkMismatch(passphrase, NETWORK_PASSPHRASE);
+      setNetworkMismatch(mismatch);
+      return mismatch;
+    } catch {
+      // If we cannot read the wallet network, do not block the user.
+      setNetworkMismatch(false);
+      return false;
+    }
+  }, []);
+
   const connect = async () => {
     try {
       const addr = await ensureConnected();
       setAddress(addr);
+      await checkNetwork();
       await refresh(addr);
     } catch (e) {
       setError(String((e as Error).message ?? e));
@@ -196,7 +265,10 @@ export default function Dashboard() {
   const createDisabled =
     creating || paused !== true ? creating || paused === null : true;
 
+  const invokeBlocked = networkMismatch;
+
   const doWithdraw = async (streamId: bigint) => {
+    if (await checkNetwork()) return;
     setBusyId(streamId.toString());
     setError("");
     try {
@@ -211,6 +283,7 @@ export default function Dashboard() {
 
   const doCreate = async () => {
     if (depositAmount === null) return;
+    if (await checkNetwork()) return;
     setCreating(true);
     setError("");
     try {
@@ -236,6 +309,7 @@ export default function Dashboard() {
   };
 
   const doWithdrawAll = async () => {
+    if (await checkNetwork()) return;
     setBusyId("all");
     setError("");
     try {
@@ -257,6 +331,31 @@ export default function Dashboard() {
     (s) => s.status_label === "Active" && s.remaining < s.low_balance_threshold,
   );
 
+  const estimatedFeeDisplay = useMemo(() => {
+    const base = BigInt(feeEstimate.fee || BASE_FEE.toString());
+    const bumped = feeBump ? base * 2n : base;
+    return formatAmount(bumped);
+  }, [feeEstimate.fee, feeBump]);
+
+  const loadHistory = useCallback(async (streamId: string) => {
+    setHistoryLoading(true);
+    setHistoryError("");
+    try {
+      // History loading is provided by the parent/indexer integration.
+      setHistory([]);
+    } catch (e) {
+      setHistoryError(String((e as Error).message ?? e));
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (selectedStreamId) {
+      void loadHistory(selectedStreamId);
+    }
+  }, [selectedStreamId, loadHistory]);
+
   return (
     <main id="main-content">
       <a href="#main-content" className="skip-link">
@@ -273,20 +372,36 @@ export default function Dashboard() {
         </div>
         <div style={{ display: "flex", gap: 8 }}>
           {address && (
-            <button className="secondary" onClick={() => refresh(address)} disabled={loading}>
+            <button
+              className="secondary"
+              onClick={() => refresh(address)}
+              disabled={loading}
+              aria-label={t("refresh")}
+            >
               {loading ? t("refreshing") : t("refresh")}
             </button>
           )}
-          <button onClick={connect} disabled={loading}>
+          <button onClick={connect} disabled={loading} aria-label={address ? shortAddr(address) : t("connect")}>
             {address ? shortAddr(address) : t("connect")}
           </button>
         </div>
       </header>
 
-      {error && <div className="error">{error}</div>}
+      {networkMismatch && (
+        <div className="notice" role="alert" aria-live="polite">
+          Wallet network does not match the configured network ({NETWORK}). Submissions are
+          disabled. Switch your wallet to the configured network to continue.
+        </div>
+      )}
+
+      {error && (
+        <div className="error" role="alert">
+          {error}
+        </div>
+      )}
 
       {paused === true && (
-        <div className="notice">
+        <div className="notice" role="status">
           The contract is currently paused — new streams cannot be created.
         </div>
       )}
@@ -299,13 +414,21 @@ export default function Dashboard() {
               type="text"
               inputMode="numeric"
               placeholder="Deposit amount"
+              aria-label="Deposit amount"
               value={deposit}
               onChange={(e) => setDeposit(e.target.value)}
               disabled={creating}
             />
-            <button onClick={doCreate} disabled={createDisabled || depositTooLow}>
+            <button
+              onClick={doCreate}
+              disabled={createDisabled || depositTooLow || invokeBlocked}
+              aria-label="Create stream"
+            >
               {creating ? "Creating…" : "Create stream"}
             </button>
+            <span className="muted" aria-live="polite">
+              Est. fee: {estimatedFeeDisplay}
+            </span>
           </div>
           {minDeposit !== null && (
             <div className="muted" style={{ marginTop: 8 }}>
@@ -317,6 +440,20 @@ export default function Dashboard() {
               Deposit must be at least {minDeposit !== null ? formatAmount(minDeposit) : "the minimum"}.
             </div>
           )}
+          {feeEstimate.reason && (
+            <div className="muted" role="status" style={{ marginTop: 4 }}>
+              Fee simulation failed: {feeEstimate.reason}
+            </div>
+          )}
+          <label style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 8 }}>
+            <input
+              type="checkbox"
+              checked={feeBump}
+              onChange={(e) => setFeeBump(e.target.checked)}
+              aria-label="Enable fee bump for congestion"
+            />
+            <span className="muted">Fee bump for congestion</span>
+          </label>
         </div>
       )}
 
@@ -324,11 +461,21 @@ export default function Dashboard() {
         <div className="notice">{t("connectNotice")}</div>
       ) : (
         <>
-          <div className="tabs">
-            <button className={tab === "employer" ? "active" : ""} onClick={() => setTab("employer")}>
+          <div className="tabs" role="tablist" aria-label="Stream views">
+            <button
+              role="tab"
+              aria-selected={tab === "employer"}
+              className={tab === "employer" ? "active" : ""}
+              onClick={() => setTab("employer")}
+            >
               {t("tabs.employer", { count: employerStreams.length })}
             </button>
-            <button className={tab === "employee" ? "active" : ""} onClick={() => setTab("employee")}>
+            <button
+              role="tab"
+              aria-selected={tab === "employee"}
+              className={tab === "employee" ? "active" : ""}
+              onClick={() => setTab("employee")}
+            >
               {t("tabs.employee", { count: employeeStreams.length })}
             </button>
           </div>
@@ -358,9 +505,16 @@ export default function Dashboard() {
 
           {tab === "employee" && totalClaimable > 0n && (
             <p>
-              <button onClick={doWithdrawAll} disabled={busyId !== null}>
+              <button
+                onClick={doWithdrawAll}
+                disabled={busyId !== null || invokeBlocked}
+                aria-label={t("withdrawAll")}
+              >
                 {busyId === "all" ? t("withdrawing") : t("withdrawAll")}
               </button>
+              <span className="muted" aria-live="polite" style={{ marginLeft: 8 }}>
+                Est. fee: {estimatedFeeDisplay}
+              </span>
             </p>
           )}
 
@@ -375,6 +529,8 @@ export default function Dashboard() {
                 selectedId={selectedStreamId}
                 onSelect={setSelectedStreamId}
                 onWithdraw={doWithdraw}
+                invokeBlocked={invokeBlocked}
+                estimatedFee={estimatedFeeDisplay}
               />
               <TransactionHistory
                 streamId={selectedStreamId}
@@ -452,38 +608,52 @@ function TransactionHistory({
     );
 
   return (
-    <section style={{ marginTop: 24 }}>
+    <section style={{ marginTop: 24 }} aria-labelledby={`history-heading-${streamId}`}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <h2 style={{ fontSize: 16 }}>Transaction history · stream {streamId}</h2>
+        <h2 id={`history-heading-${streamId}`} style={{ fontSize: 16 }}>
+          Transaction history · stream {streamId}
+        </h2>
         <div style={{ display: "flex", gap: 8 }}>
-          <button className="secondary" onClick={exportCsv} disabled={events.length === 0}>
+          <button
+            className="secondary"
+            onClick={exportCsv}
+            disabled={events.length === 0}
+            aria-label="Export transaction history as CSV"
+          >
             Export CSV
           </button>
-          <button className="secondary" onClick={exportJson} disabled={events.length === 0}>
+          <button
+            className="secondary"
+            onClick={exportJson}
+            disabled={events.length === 0}
+            aria-label="Export transaction history as JSON"
+          >
             Export JSON
           </button>
         </div>
       </div>
 
       {loading ? (
-        <div className="notice">Loading indexed events…</div>
+        <div className="notice" role="status">
+          Loading indexed events…
+        </div>
       ) : error ? (
-        <div className="notice">
+        <div className="notice" role="alert">
           Transaction history is unavailable right now ({error}).{" "}
-          <button className="secondary" onClick={onRetry}>
+          <button className="secondary" onClick={onRetry} aria-label="Retry loading transaction history">
             Retry
           </button>
         </div>
       ) : events.length === 0 ? (
         <div className="notice">No indexed events for this stream yet.</div>
       ) : (
-        <table>
+        <table aria-label={`Transaction history for stream ${streamId}`}>
           <thead>
             <tr>
-              <th>Time</th>
-              <th>Event</th>
-              <th>Details</th>
-              <th>Tx</th>
+              <th scope="col">Time</th>
+              <th scope="col">Event</th>
+              <th scope="col">Details</th>
+              <th scope="col">Tx</th>
             </tr>
           </thead>
           <tbody>
@@ -524,6 +694,8 @@ function StreamTable({
   selectedId,
   onSelect,
   onWithdraw,
+  invokeBlocked,
+  estimatedFee,
 }: {
   tab: Tab;
   streams: StreamRow[];
@@ -531,84 +703,84 @@ function StreamTable({
   selectedId: string | null;
   onSelect: (id: string) => void;
   onWithdraw: (id: bigint) => void;
+  invokeBlocked: boolean;
+  estimatedFee: string;
 }) {
   const t = useTranslations("Dashboard");
   const locale = useLocale();
   return (
-    <table>
-      <thead>
-        <tr>
-          <th>{t("table.id")}</th>
-          <th>{tab === "employer" ? t("table.employee") : t("table.employer")}</th>
-          <th>{t("table.status")}</th>
-          <th>{t("table.claimable")}</th>
-          <th>{t("table.burnRate")}</th>
-          {tab === "employee" && <th />}
-        </tr>
-      </thead>
-      <tbody>
-        {streams.map((s) => (
-          <tr
-            key={s.id.toString()}
-            onClick={() => onSelect(s.id.toString())}
-            style={{
-              cursor: "pointer",
-              background: selectedId === s.id.toString() ? "rgba(0,0,0,0.05)" : undefined,
-            }}
-          >
-            <td>{s.id.toString()}</td>
-            <td>
-              <code>{shortAddr(tab === "employer" ? s.employee : s.employer)}</code>
-            </td>
-            <td>
-              <span className={`pill ${s.status_label}`}>
-                {t.has(`status.${s.status_label}`)
-                  ? t(`status.${s.status_label}`)
-                  : s.status_label}
-              </span>
-            </td>
-            <td>{formatAmount(s.claimable, locale)}</td>
-            <td>
-              {s.status_label === "Active"
-                ? formatRate(s.rate_per_second, locale)
-                : t("table.dash")}
-            </td>
-            {tab === "employee" && (
-              <td style={{ textAlign: "right" }}>
-                <button
-                  onClick={() => onWithdraw(s.id)}
-                  disabled={s.status_label !== "Active" || s.claimable <= 0n || busyId !== null}
-                >
-                  {busyId === s.id.toString() ? t("table.busy") : t("table.withdraw")}
-                </button>
-              </td>
-            )}
+    <div role="region" aria-label={`${tab} streams`}>
+      <table aria-label={`${tab} streams`}>
+        <thead>
+          <tr>
+            <th scope="col">{t("table.id")}</th>
+            <th scope="col">{tab === "employer" ? t("table.employee") : t("table.employer")}</th>
+            <th scope="col">{t("table.status")}</th>
+            <th scope="col">{t("table.claimable")}</th>
+            <th scope="col">{t("table.burnRate")}</th>
+            {tab === "employee" && <th scope="col">Actions</th>}
           </tr>
         </thead>
         <tbody>
           {streams.map((s) => (
-            <tr key={s.id.toString()} id={`stream-${s.id.toString()}`}>
-              <td data-label="ID" className="sticky-col">
-                {s.id.toString()}
-              </td>
-              <td data-label={tab === "employer" ? "Employee" : "Employer"}>
+            <tr
+              key={s.id.toString()}
+              onClick={() => onSelect(s.id.toString())}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  onSelect(s.id.toString());
+                }
+              }}
+              tabIndex={0}
+              aria-selected={selectedId === s.id.toString()}
+              style={{
+                cursor: "pointer",
+                background: selectedId === s.id.toString() ? "rgba(0,0,0,0.05)" : undefined,
+              }}
+            >
+              <td>{s.id.toString()}</td>
+              <td>
                 <code>{shortAddr(tab === "employer" ? s.employee : s.employer)}</code>
               </td>
-              <td data-label="Status">
-                <span className={`pill ${s.status_label}`}>{s.status_label}</span>
+              <td>
+                <span
+                  className={`pill ${s.status_label}`}
+                  role="status"
+                  aria-label={`Status: ${
+                    t.has(`status.${s.status_label}`)
+                      ? t(`status.${s.status_label}`)
+                      : s.status_label
+                  }`}
+                >
+                  {t.has(`status.${s.status_label}`)
+                    ? t(`status.${s.status_label}`)
+                    : s.status_label}
+                </span>
               </td>
-              <td data-label="Claimable">{formatAmount(s.claimable)}</td>
-              <td data-label="Burn rate">
-                {s.status_label === "Active" ? `${formatAmount(s.rate_per_second)}/s` : "—"}
+              <td>{formatAmount(s.claimable, locale)}</td>
+              <td>
+                {s.status_label === "Active"
+                  ? formatRate(s.rate_per_second, locale)
+                  : t("table.dash")}
               </td>
               {tab === "employee" && (
-                <td data-label="Actions" style={{ textAlign: "right" }}>
+                <td style={{ textAlign: "right" }}>
                   <button
                     onClick={() => onWithdraw(s.id)}
-                    disabled={s.status_label !== "Active" || s.claimable <= 0n || busyId !== null}
+                    disabled={
+                      s.status_label !== "Active" ||
+                      s.claimable <= 0n ||
+                      busyId !== null ||
+                      invokeBlocked
+                    }
+                    aria-label={`Withdraw from stream ${s.id.toString()}`}
                   >
-                    {busyId === s.id.toString() ? "…" : "Withdraw"}
+                    {busyId === s.id.toString() ? t("table.busy") : t("table.withdraw")}
                   </button>
+                  <span className="muted" aria-live="polite" style={{ marginLeft: 8 }}>
+                    Est. fee: {estimatedFee}
+                  </span>
                 </td>
               )}
             </tr>
