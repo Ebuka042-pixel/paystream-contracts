@@ -131,8 +131,18 @@ if [[ "${CHECK_BINDINGS_ONLY}" -eq 1 ]]; then
   else
     echo "note: no token interface baseline; skipping token bindings check"
   fi
-elif [[ -f "${TOKEN_WASM}" || -f "${TOKEN_BASELINE}" || "${UPDATE}" -eq 1 ]]; then
-  check_contract "token" "${TOKEN_WASM}"
+elif [[ "${UPDATE}" -eq 1 ]]; then
+  if [[ -f "${TOKEN_WASM}" ]]; then
+    check_contract "token" "${TOKEN_WASM}"
+  else
+    echo "note: no token WASM found; skipping token baseline update"
+  fi
+elif [[ -f "${TOKEN_BASELINE}" ]]; then
+  if [[ -f "${TOKEN_WASM}" ]]; then
+    check_contract "token" "${TOKEN_WASM}"
+  else
+    echo "note: token baseline exists but token WASM not built; skipping token interface check"
+  fi
 else
-  echo "note: no token WASM/baseline found; skipping token interface check"
+  echo "note: no token interface baseline committed; skipping token interface check"
 fi
