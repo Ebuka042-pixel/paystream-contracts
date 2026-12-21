@@ -25,6 +25,7 @@ PayStream lets employers stream salaries to employees in real-time, per-second. 
 - **Transparent** — every stream, withdrawal, and cancellation is an immutable on-chain event
 - **Stellar-native** — built on Stellar's fast, low-fee infrastructure with Soroban smart contracts
 - **Flexible** — pause, resume, top-up, or cancel streams; optional hard stop time
+- **Bounty-friendly** - contribution and bounty claim process in [docs/bounties.md](docs/bounties.md) (funding config: [.github/FUNDING.yml](.github/FUNDING.yml))
 - **Multi-token** — each stream can use any [SEP-41](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0041.md) compliant token; employer and employee can run concurrent streams in different assets
 - **Native XLM** — stream Stellar's native asset via its Stellar Asset Contract (SAC) address; no custom token deployment needed (see [docs/testnet.md](docs/testnet.md#native-xlm-streams-sac))
 - **Multi-network** — the same indexer and dashboard stack runs against testnet or mainnet; the network is selected by environment, with per-network passphrase, RPC URL, and contract IDs validated at startup
