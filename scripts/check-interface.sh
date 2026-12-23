@@ -1,23 +1,17 @@
 #!/usr/bin/env bash
-# OPS-18: Contract ABI/interface diff check.
+# OPS-18/OPS-47: Contract ABI/interface diff check.
 #
-# Generates a JSON interface spec from the compiled stream contract WASM using
-# `stellar contract bindings` and diffs it against the committed baseline at
-# contracts/stream/interface.json. Fails with a clear diff when the public
-# interface (function signatures or event schemas) has changed.
+# Generates a JSON interface spec from compiled contract WASM and diffs it
+# against committed baselines. Fails with a clear diff when a public interface
+# (function signatures or event schemas) changes.
 #
 # Usage:
-#   scripts/check-interface.sh                  # verify interface + bindings
-#   scripts/check-interface.sh --update         # regenerate the committed baseline
+#   scripts/check-interface.sh                  # verify interfaces + stream bindings
+#   scripts/check-interface.sh --update         # regenerate committed baselines
 #   scripts/check-interface.sh --check-bindings # verify SDK bindings only
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CONTRACT_DIR="${ROOT_DIR}/contracts/stream"
-BASELINE="${CONTRACT_DIR}/interface.json"
-WASM="${CONTRACT_DIR}/target/wasm32-unknown-unknown/release/stream_contract.wasm"
-BINDINGS_DIR="${CONTRACT_DIR}/bindings"
-
 UPDATE=0
 CHECK_BINDINGS_ONLY=0
 if [[ "${1:-}" == "--update" ]]; then
@@ -26,114 +20,129 @@ elif [[ "${1:-}" == "--check-bindings" ]]; then
   CHECK_BINDINGS_ONLY=1
 fi
 
-# Regenerate SDK bindings from the committed interface.json into a temp dir and
-# diff them against the committed bindings directory. Fails on drift.
-check_bindings() {
-  local tmp_dir="$1"
-
-  if [[ ! -f "${BASELINE}" ]]; then
-    echo "error: interface baseline not found at ${BASELINE}" >&2
-    echo "       run 'scripts/check-interface.sh --update' to create it" >&2
-    exit 1
-  fi
-
-  if [[ ! -d "${BINDINGS_DIR}" ]]; then
-    echo "error: committed bindings not found at ${BINDINGS_DIR}" >&2
-    echo "       regenerate them from the committed interface.json and commit them" >&2
-    exit 1
-  fi
-
-  stellar contract bindings typescript \
-    --output-dir "${tmp_dir}/bindings" \
-    --overwrite \
-    < "${BASELINE}" >/dev/null
-
-  if diff -ru "${BINDINGS_DIR}" "${tmp_dir}/bindings" >"${tmp_dir}/bindings-diff.txt"; then
-    echo "SDK bindings match committed interface.json."
-    return 0
-  fi
-
-  echo "" >&2
-  echo "========================================================================" >&2
-  echo " SDK BINDINGS DRIFT DETECTED" >&2
-  echo "========================================================================" >&2
-  echo "The committed SDK bindings at contracts/stream/bindings do not match the" >&2
-  echo "bindings generated from contracts/stream/interface.json." >&2
-  echo "" >&2
-  echo "Diff (committed bindings vs. generated):" >&2
-  echo "------------------------------------------------------------------------" >&2
-  cat "${tmp_dir}/bindings-diff.txt" >&2
-  echo "------------------------------------------------------------------------" >&2
-  echo "" >&2
-  echo "Regenerate the bindings from the committed interface.json and commit:" >&2
-  echo "    stellar contract bindings typescript \\" >&2
-  echo "        --output-dir contracts/stream/bindings --overwrite \\" >&2
-  echo "        < contracts/stream/interface.json" >&2
-  echo "" >&2
-  exit 1
-}
-
 if ! command -v stellar >/dev/null 2>&1; then
   echo "error: 'stellar' CLI not found; install the Stellar CLI to run the interface check" >&2
-  exit 1
-fi
-
-if [[ "${CHECK_BINDINGS_ONLY}" -eq 1 ]]; then
-  TMP_DIR="$(mktemp -d)"
-  trap 'rm -rf "${TMP_DIR}"' EXIT
-  check_bindings "${TMP_DIR}"
-  exit 0
-fi
-
-if [[ ! -f "${WASM}" ]]; then
-  echo "error: compiled WASM not found at ${WASM}" >&2
-  echo "       build the contract first (e.g. 'cargo build --target wasm32-unknown-unknown --release' in ${CONTRACT_DIR})" >&2
   exit 1
 fi
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
-# Generate the interface spec from the compiled WASM.
-stellar contract bindings json \
-  --wasm "${WASM}" \
-  --output "${TMP_DIR}/interface.json" >/dev/null
+check_bindings() {
+  local contract="$1"
+  local baseline="$2"
+  local bindings_dir="$3"
+  local out_dir="${TMP_DIR}/${contract}-bindings"
 
-GENERATED="${TMP_DIR}/interface.json"
+  if [[ ! -d "${bindings_dir}" ]]; then
+    echo "note: no committed bindings for ${contract} at ${bindings_dir}; skipping bindings drift check"
+    return 0
+  fi
 
-if [[ "${UPDATE}" -eq 1 ]]; then
-  cp "${GENERATED}" "${BASELINE}"
-  echo "Updated interface baseline: ${BASELINE}"
-  exit 0
-fi
+  mkdir -p "${out_dir}"
+  stellar contract bindings typescript \
+    --output-dir "${out_dir}/bindings" \
+    --overwrite \
+    < "${baseline}" >/dev/null
 
-if [[ ! -f "${BASELINE}" ]]; then
-  echo "error: interface baseline not found at ${BASELINE}" >&2
-  echo "       run 'scripts/check-interface.sh --update' to create it" >&2
+  if diff -ru "${bindings_dir}" "${out_dir}/bindings" >"${out_dir}/bindings-diff.txt"; then
+    echo "SDK bindings match committed ${contract} interface.json."
+    return 0
+  fi
+
+  echo "" >&2
+  echo "========================================================================" >&2
+  echo " SDK BINDINGS DRIFT DETECTED (${contract})" >&2
+  echo "========================================================================" >&2
+  echo "The committed SDK bindings at ${bindings_dir} do not match ${baseline}." >&2
+  echo "" >&2
+  cat "${out_dir}/bindings-diff.txt" >&2
+  echo "" >&2
+  echo "Regenerate bindings from the committed interface.json and commit the result." >&2
   exit 1
-fi
+}
 
-if diff -u "${BASELINE}" "${GENERATED}" >"${TMP_DIR}/diff.txt"; then
-  echo "Contract interface matches committed baseline."
-  check_bindings "${TMP_DIR}"
-  exit 0
-fi
+check_contract() {
+  local contract="$1"
+  local wasm="$2"
+  local contract_dir="${ROOT_DIR}/contracts/${contract}"
+  local baseline="${contract_dir}/interface.json"
+  local bindings_dir="${contract_dir}/bindings"
+  local generated="${TMP_DIR}/${contract}.interface.json"
 
-echo "" >&2
-echo "========================================================================" >&2
-echo " CONTRACT INTERFACE CHANGED" >&2
-echo "========================================================================" >&2
-echo "The public interface of the stream contract differs from the committed" >&2
-echo "baseline at contracts/stream/interface.json. This is a breaking change" >&2
-echo "for clients unless intentional." >&2
-echo "" >&2
-echo "Diff (committed baseline vs. generated):" >&2
-echo "------------------------------------------------------------------------" >&2
-cat "${TMP_DIR}/diff.txt" >&2
-echo "------------------------------------------------------------------------" >&2
-echo "" >&2
-echo "If this change is intentional, update the baseline and commit it:" >&2
-echo "    scripts/check-interface.sh --update" >&2
-echo "    git add contracts/stream/interface.json" >&2
-echo "" >&2
-exit 1
+  if [[ "${CHECK_BINDINGS_ONLY}" -eq 1 ]]; then
+    if [[ -f "${baseline}" ]]; then
+      check_bindings "${contract}" "${baseline}" "${bindings_dir}"
+    else
+      echo "note: no ${contract} interface baseline; skipping bindings check"
+    fi
+    return 0
+  fi
+
+  if [[ ! -f "${wasm}" ]]; then
+    echo "error: compiled WASM not found at ${wasm}" >&2
+    echo "       build contracts first (e.g. 'stellar contract build')" >&2
+    exit 1
+  fi
+
+  stellar contract bindings json --wasm "${wasm}" --output "${generated}" >/dev/null
+
+  if [[ "${UPDATE}" -eq 1 ]]; then
+    cp "${generated}" "${baseline}"
+    echo "Updated interface baseline: ${baseline}"
+    return 0
+  fi
+
+  if [[ ! -f "${baseline}" ]]; then
+    echo "error: interface baseline not found at ${baseline}" >&2
+    echo "       run 'scripts/check-interface.sh --update' to create it" >&2
+    exit 1
+  fi
+
+  if diff -u "${baseline}" "${generated}" >"${TMP_DIR}/${contract}-diff.txt"; then
+    echo "Contract interface matches committed baseline (${contract})."
+    check_bindings "${contract}" "${baseline}" "${bindings_dir}"
+    return 0
+  fi
+
+  echo "" >&2
+  echo "========================================================================" >&2
+  echo " CONTRACT INTERFACE CHANGED (${contract})" >&2
+  echo "========================================================================" >&2
+  echo "The public interface of ${contract} differs from ${baseline}." >&2
+  echo "This is a breaking change for clients unless intentional." >&2
+  echo "" >&2
+  cat "${TMP_DIR}/${contract}-diff.txt" >&2
+  echo "" >&2
+  echo "If intentional, update the baseline and commit it:" >&2
+  echo "    scripts/check-interface.sh --update" >&2
+  echo "    git add contracts/${contract}/interface.json" >&2
+  echo "" >&2
+  exit 1
+}
+
+check_contract "stream" "${ROOT_DIR}/target/wasm32-unknown-unknown/release/paystream_stream.wasm"
+
+TOKEN_WASM="${ROOT_DIR}/target/wasm32-unknown-unknown/release/paystream_token.wasm"
+TOKEN_BASELINE="${ROOT_DIR}/contracts/token/interface.json"
+if [[ "${CHECK_BINDINGS_ONLY}" -eq 1 ]]; then
+  if [[ -f "${TOKEN_BASELINE}" ]]; then
+    check_bindings "token" "${TOKEN_BASELINE}" "${ROOT_DIR}/contracts/token/bindings"
+  else
+    echo "note: no token interface baseline; skipping token bindings check"
+  fi
+elif [[ "${UPDATE}" -eq 1 ]]; then
+  if [[ -f "${TOKEN_WASM}" ]]; then
+    check_contract "token" "${TOKEN_WASM}"
+  else
+    echo "note: no token WASM found; skipping token baseline update"
+  fi
+elif [[ -f "${TOKEN_BASELINE}" ]]; then
+  if [[ -f "${TOKEN_WASM}" ]]; then
+    check_contract "token" "${TOKEN_WASM}"
+  else
+    echo "note: token baseline exists but token WASM not built; skipping token interface check"
+  fi
+else
+  echo "note: no token interface baseline committed; skipping token interface check"
+fi

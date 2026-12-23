@@ -60,3 +60,7 @@ path = "src/prop_claimable_invariant.rs"
 [[bin]]
 name = "prop_linear_vest_pause_resume"
 path = "src/prop_linear_vest_pause_resume.rs"
+
+[[bin]]
+name = "prop_split_basis_rounding"
+path = "src/prop_split_basis_rounding.rs"

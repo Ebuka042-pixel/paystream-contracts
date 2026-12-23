@@ -3,10 +3,31 @@
   --card: #151a24;
   --border: #26303f;
   --text: #e6edf3;
-  --muted: #8b98a9;
+  /* Raised from #8b98a9 to meet WCAG AA (4.5:1) on --bg and --card. */
+  --muted: #a3b1c2;
   --accent: #4c8dff;
-  --green: #3fb950;
-  --red: #f85149;
+  /* Darker accent used as a background behind white text (>= 4.5:1). */
+  --accent-strong: #1f5fd0;
+  --green: #56d364;
+  --red: #ff7b72;
+  --amber: #e3b341;
+  --on-accent: #ffffff;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f6f8fa;
+    --card: #ffffff;
+    --border: #d0d7de;
+    --text: #1f2328;
+    --muted: #57606a;
+    --accent: #0969da;
+    --accent-strong: #0550ae;
+    --green: #1a7f37;
+    --red: #cf222e;
+    --amber: #9a6700;
+    --on-accent: #ffffff;
+  }
 }
 
 * {
@@ -49,8 +70,8 @@ tr[tabindex]:focus-visible {
   left: -9999px;
   top: 0;
   z-index: 1000;
-  background: var(--accent);
-  color: #fff;
+  background: var(--accent-strong);
+  color: var(--on-accent);
   padding: 8px 16px;
   border-radius: 0 0 8px 0;
   font-size: 14px;
@@ -90,8 +111,8 @@ h1 {
 }
 
 button {
-  background: var(--accent);
-  color: #fff;
+  background: var(--accent-strong);
+  color: var(--on-accent);
   border: 0;
   border-radius: 8px;
   padding: 8px 16px;
@@ -100,8 +121,27 @@ button {
 }
 
 button:disabled {
-  opacity: 0.5;
+  opacity: 0.6;
   cursor: not-allowed;
+}
+
+/* Icon-only controls: keep a 44x44px minimum target and an accessible name. */
+.icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 8px;
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+
+.icon-button svg {
+  width: 18px;
+  height: 18px;
+  fill: currentColor;
 }
 
 button.secondary {
@@ -125,6 +165,7 @@ button.secondary {
 .tabs button.active {
   border-color: var(--accent);
   color: var(--text);
+  font-weight: 600;
 }
 
 .cards {
@@ -195,28 +236,32 @@ tr:last-child td {
   font-weight: 600;
 }
 
+.pill {
+  border: 1px solid currentColor;
+}
+
 .pill.Active {
-  background: rgba(63, 185, 80, 0.15);
+  background: rgba(86, 211, 100, 0.15);
   color: var(--green);
 }
 
 .pill.Paused {
-  background: rgba(210, 153, 34, 0.15);
-  color: #d29922;
+  background: rgba(227, 179, 65, 0.15);
+  color: var(--amber);
 }
 
 .pill.Cancelled {
-  background: rgba(248, 81, 73, 0.15);
+  background: rgba(255, 123, 114, 0.15);
   color: var(--red);
 }
 
 .pill.Exhausted {
-  background: rgba(139, 152, 169, 0.15);
+  background: rgba(163, 177, 194, 0.15);
   color: var(--muted);
 }
 
 .error {
-  background: rgba(248, 81, 73, 0.1);
+  background: rgba(255, 123, 114, 0.12);
   border: 1px solid var(--red);
   color: var(--red);
   border-radius: 8px;
@@ -234,18 +279,51 @@ tr:last-child td {
   color: var(--muted);
 }
 
-.low-balance-banner {
+.low-balance-banner,
+.network-mismatch-banner {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
-  background: rgba(210, 153, 34, 0.1);
-  border: 1px solid #d29922;
-  color: #d29922;
+  background: rgba(227, 179, 65, 0.12);
+  border: 1px solid var(--amber);
+  color: var(--amber);
   border-radius: 8px;
   padding: 10px 14px;
   margin-bottom: 16px;
   font-size: 14px;
+}
+
+.network-mismatch-banner {
+  background: rgba(255, 123, 114, 0.12);
+  border-color: var(--red);
+  color: var(--red);
+}
+
+.fee-estimate {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  font-size: 14px;
+  color: var(--text);
+}
+
+.fee-estimate .fee-label {
+  color: var(--muted);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.fee-estimate .fee-value {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .low-balance-banner .banner-body {
@@ -263,7 +341,8 @@ tr:last-child td {
   text-decoration: underline;
 }
 
-.low-balance-banner .banner-dismiss {
+.low-balance-banner .banner-dismiss,
+.network-mismatch-banner .banner-dismiss {
   background: transparent;
   border: 1px solid currentColor;
   color: inherit;
@@ -359,4 +438,39 @@ tr:last-child td {
 code {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 13px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media (forced-colors: active) {
+  :focus-visible,
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [tabindex]:focus-visible,
+  tr[tabindex]:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  .pill,
+  .card,
+  .error,
+  .notice,
+  .low-balance-banner,
+  .network-mismatch-banner,
+  .fee-estimate {
+    border: 1px solid CanvasText;
+  }
 }

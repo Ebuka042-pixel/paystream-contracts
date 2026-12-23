@@ -139,6 +139,40 @@ The inline comment in `lib.rs::cancel_stream` documents this reasoning at the co
 
 ---
 
+## 4a. Cross-Contract Paths Added After the Original Audit (SEC-39)
+
+The following paths were introduced after the Trail of Bits review and were re-audited for
+reentrancy under the same SDK v22.0.0 execution model (§2). All of them reach the token
+contract only through leaf calls (`transfer`, `transfer_from`), so no cycle back into
+`StreamContract` exists today. The `stream.locked` flag is the defence-in-depth guard.
+
+| Path | Cross-contract calls | `locked` guard | State written before the call | Verdict |
+|---|---|---|---|---|
+| `withdraw` | `payout` → `token::transfer` (1 per beneficiary), then `maybe_auto_topup` → `token::try_transfer_from` | **Yes** — set before `payout`, cleared after `maybe_auto_topup` | `withdrawn`, `last_withdraw_time`, `pending_accrual`, `status` | Safe |
+| `withdraw_amount` | same as `withdraw` | **Yes** — same set/clear window | same as `withdraw` | Safe |
+| `withdraw_all` | loops `withdraw` per stream | **Yes** — inherited per stream | per stream | Safe |
+| `transfer_receipt` | none (storage-only) | N/A | receipt owner written before any event | Safe |
+| `settle` | `payout` → `token::transfer` | **Yes** — same guard as `withdraw` | terminal status written before payout | Safe |
+| `transfer_stream` | none (storage-only) | N/A | employer/owner reassigned atomically | Safe |
+| `maybe_auto_topup` | `token::try_transfer_from` | **Yes** — only ever called inside the `withdraw` lock window | `deposit`, `status`, `total_topped_up` written after the call returns | Safe |
+| split withdraw (`payout` with beneficiaries) | N beneficiary `token::transfer` calls | **Yes** — inherited from `withdraw` | `withdrawn` updated before the loop; `distributed` is a local accumulator, not stream state | Safe |
+
+Notes:
+
+1. **`maybe_auto_topup` ordering.** The top-up call happens *inside* the `locked` window and its
+   result is applied to `stream` only after `try_transfer_from` returns. A failure is swallowed
+   (`Ok(Ok(()))` match) and never reverts the withdraw, so a hostile token cannot use the
+   top-up to re-enter a half-updated stream.
+2. **Split payout loop.** Each beneficiary transfer is a leaf call; the running `distributed`
+   total lives in a local variable, so no partially-distributed state is ever persisted. If a
+   later transfer panics, the whole transaction (including the `locked = true` write) rolls back.
+3. **`transfer_receipt` / `transfer_stream`** perform no cross-contract calls at all; they are
+   listed here only to confirm the audit scope is complete.
+4. **`settle`** reuses the `withdraw` guard and writes the terminal status before paying out,
+   so a re-entrant `settle`/`withdraw` would hit `ERR_REENTRANT` rather than double-pay.
+
+---
+
 ## 5. Risk Assessment
 
 | Scenario | Likelihood (SDK v22.0.0) | Impact | Mitigation |
@@ -147,6 +181,10 @@ The inline comment in `lib.rs::cancel_stream` documents this reasoning at the co
 | Re-entrant `cancel_stream` via token callback | **Not possible** — no callback mechanism | High | Inline documentation; no re-entrant state read between transfers |
 | Re-entrant `maybe_auto_topup` via malicious token `transfer_from` | **Not possible** — no callback mechanism | High | `stream.locked` remains set across the top-up; re-entry panics with `E003`; deposit updated only after `transfer_from` succeeds |
 | Re-entrant `create_stream` | **Not possible** | Medium | N/A |
+| Re-entrant `settle` / `withdraw_amount` / `withdraw_all` | **Not possible** — no callback mechanism | Critical | `stream.locked` guard (defence-in-depth) |
+| Re-entrant `maybe_auto_topup` via `transfer_from` | **Not possible** — no callback mechanism | High | Runs inside the `withdraw` lock window; state applied after the call |
+| Re-entrant split payout (N beneficiary transfers) | **Not possible** — leaf calls only | High | `stream.locked` guard; `distributed` is a local accumulator |
+| Re-entrant `transfer_receipt` / `transfer_stream` | **Not possible** — no cross-contract calls | Low | N/A |
 | Future SDK introduces callback mechanism | Possible on major version bump | Critical | Re-verify per checklist below |
 
 ---
