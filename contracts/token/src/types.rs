@@ -95,6 +95,8 @@ pub enum TokenError {
     InvalidAddress = 13,
     /// T014: operation is not supported.
     Unsupported = 14,
+    /// T015: requested max supply is below the current total supply.
+    MaxSupplyBelowSupply = 15,
 }
 </｜｜DSML｜｜ parameter>
 </｜｜DSML｜｜ invoke>

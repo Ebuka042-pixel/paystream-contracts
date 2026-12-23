@@ -8,6 +8,10 @@ on:
   schedule:
     - cron: '0 6 * * 1'
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   STELLAR_CLI_VERSION: 27.0.0
@@ -62,7 +66,7 @@ jobs:
         if: failure() && matrix.toolchain == 'nightly'
         run: |
           echo "::warning::Tests failed on nightly Rust (non-blocking)"
-          echo "⚠️ Nightly Rust build/tests failed (non-blocking)." >> "$GITHUB_STEP_SUMMARY"
+          echo "?? Nightly Rust build/tests failed (non-blocking)." >> "$GITHUB_STEP_SUMMARY"
 
   build-wasm:
     name: Build WASM
@@ -109,14 +113,14 @@ jobs:
             size=$(stat -c %s "$f")
             name=$(basename "$f")
             if [ "$size" -gt "$MAX" ]; then
-              state="❌ exceeds 128 KB"
+              state="? exceeds 128 KB"
               echo "::error file=$f::$name is $size bytes, exceeding the 128 KB limit"
               status=1
             elif [ "$size" -gt "$WARN" ]; then
-              state="⚠️ exceeds 100 KB"
+              state="?? exceeds 100 KB"
               echo "::warning file=$f::$name is $size bytes, approaching the 128 KB limit"
             else
-              state="✅ ok"
+              state="? ok"
             fi
             echo "| $name | $size | $((size / 1024)) | $state |" >> "$GITHUB_STEP_SUMMARY"
           done
@@ -228,7 +232,9 @@ jobs:
           fi
 
           echo "SDK bindings match interface.json."
-=======
+
+      - name: Check contract interfaces and SDK bindings
+        run: scripts/check-interface.sh
 
       - name: Upload WASM artifacts
         uses: actions/upload-artifact@v7

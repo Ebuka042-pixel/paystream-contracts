@@ -31,6 +31,7 @@ MuxedAddress, amount: i128)`), against soroban-sdk 28.0.0.
 | `name() -> String` | ✅ | Default `"PayStream Token"`; set-once via `set_metadata`. |
 | `symbol() -> String` | ✅ | Default `"PST"`; set-once via `set_metadata`. |
 | `metadata() -> TokenMetadata` | ➕ | Non-standard convenience query (TOK-32): returns `{name, symbol, decimal}` in a single call instead of three round-trips. Read-only and backed by the same write-once storage as `decimals`/`name`/`symbol`, so results are cache-friendly and stable once `set_metadata` has been called. |
+| `max_supply() -> i128` | ➕ | Non-standard read-only query (TOK-21): returns the configured supply cap, or `0` when the token is uncapped. Backed by the same storage that `mint` checks, so clients can display the cap without a write path. |
 
 ## Events
 
@@ -43,6 +44,9 @@ decode all of them with one generic rule and no per-entrypoint special-casing.
 | SEP-41 event | Topics | Data | Status |
 |---|---|---|---|
 | `transfer` | `["transfer", from: Address, to: Address]` | `amount: i128`, or `{amount: i128, to_muxed_id: u64}` when `to` is muxed | ✅ (emitted by `transfer` and `transfer_from`) |
+| `approve` | `["approve", from: Address, spender: Address]` | `[amount: i128, expiration_ledger: u32]` | ✅ (emitted by `approve`, `increase_allowance` and `decrease_allowance`) |
+| `burn` | `["burn", from: Address]` | `amount: i128` | ✅ (emitted by `burn` and `burn_from`) |
+| `mint` (admin interface, not required by SEP-41) | `["mint", to: Address]` | `amount: i128` | ✅ |
 
 ### CAP-67 muxed addresses
 
@@ -57,9 +61,6 @@ handling is:
   topic is the underlying `Address` and the event data is
   `{amount: i128, to_muxed_id: u64}`; for a non-muxed `to` the data is the
   bare `amount: i128`. The muxed id is not persisted anywhere else.
-| `approve` | `["approve", from: Address, spender: Address]` | `[amount: i128, expiration_ledger: u32]` | ✅ (emitted by `approve`, `increase_allowance` and `decrease_allowance`) |
-| `burn` | `["burn", from: Address]` | `amount: i128` | ✅ (emitted by `burn` and `burn_from`) |
-| `mint` (admin interface, not required by SEP-41) | `["mint", to: Address]` | `amount: i128` | ✅ |
 
 Topic 0 is always the bare event name (`transfer`, `approve`, `burn`,
 `mint`) — never a tuple or a composite symbol — and the participant addresses
@@ -75,9 +76,12 @@ indexers following SEP-41 could not observe PayStream token movements.
 
 These are PayStream extensions and are outside SEP-41: `initialize`, `mint`
 (with replay-protection nonce), `admin_nonce`, `set_metadata`,
-`allowance_with_expiration`, `increase_allowance`, `decrease_allowance`,
-`allowances`, `upgrade`, `migrate`, `propose_admin`, `accept_admin`,
-`total_supply`.
+`set_max_supply` (admin-gated, nonce-protected setter for the `max_supply`
+cap; rejects a cap below the current `total_supply`, and `0` means uncapped),
+`burn_from_batch` (all-or-nothing batch burn against per-entry allowances
+with a single nonce), `allowance_with_expiration`, `increase_allowance`,
+`decrease_allowance`, `allowances`, `upgrade`, `migrate`, `propose_admin`,
+`accept_admin`, `total_supply`, `max_supply`.
 
 ## Deviations and deferred items
 
@@ -109,5 +113,8 @@ mainnet (this PR does not open issues on the upstream tracker).
   emitted `approve` event.
 - `allowances` tests cover pagination bounds, read-only behaviour, and
   filtering of expired allowances.
+- `max_supply()` (TOK-21) is covered by a snapshot test asserting the default
+  `0` (uncapped) value and the value after `set_max_supply`; `set_max_supply`
+  and `burn_from_batch` have boundary, replay-protection and expiry tests.
 - `contracts/token/fuzz` (TOK-19) fuzzes transfer, allowance and mint/burn
   invariants.
