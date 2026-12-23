@@ -3008,6 +3008,42 @@ fn test_stream_count_by_token_multiple_tokens_and_batch() {
     assert_eq!(client.stream_count_by_token(&token_b), 1);
 }
 
+/// TEST-48: after `transfer_receipt` the new holder can withdraw, the original
+/// holder's withdraw reverts with E016, and the employee index lists the new
+/// holder.
+#[test]
+fn test_transfer_receipt_then_withdraw_by_new_holder() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let new_holder = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    let stream_id =
+        client.create_stream(&employer, &employee, &token_id, &10_000, &10, &0, &None, &None);
+
+    // Accrue 100 seconds of earnings before the receipt changes hands.
+    env.ledger().with_mut(|l| l.timestamp += 100);
+
+    client.transfer_receipt(&employee, &new_holder, &stream_id);
+    assert_eq!(client.receipt_owner(&stream_id), new_holder);
+
+    // The employee index now points at the new holder.
+    assert!(client.stream_ids_by_employee(&new_holder).contains(stream_id));
+    assert_eq!(client.stream_count_by_employee(&new_holder), 1);
+
+    // The original holder can no longer withdraw (E016).
+    let original = client.try_withdraw(&employee, &stream_id);
+    assert!(original.is_err());
+
+    // The new holder withdraws successfully.
+    let withdrawn = client.withdraw(&new_holder, &stream_id);
+    assert_eq!(withdrawn, 1_000);
+    assert_eq!(client.get_stream(&stream_id).withdrawn, 1_000);
+}
+
 #[test]
 fn test_stream_ids_by_token_multiple_tokens_and_pagination() {
     let (env, client) = setup();
@@ -5633,6 +5669,72 @@ fn test_auto_topup_skipped_when_allowance_insufficient() {
 }
 
 // -----------------------------------------------------------------------
+// TEST-49 (#564): auto-topup cap boundary and max_total clamping
+// -----------------------------------------------------------------------
+
+/// When the remaining cap (max_total - total_topped_up) is smaller than
+/// topup_amount, the top-up is clamped to the remaining cap and the emitted
+/// event reports the clamped amount and the final cumulative total.
+#[test]
+fn test_auto_topup_clamped_to_remaining_max_total() {
+    use soroban_sdk::testutils::Events as _;
+    use soroban_sdk::{symbol_short, vec, IntoVal, Val, Vec as SdkVec};
+
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    // deposit=1_000, rate=10/s
+    let id = client.create_stream(&employer, &employee, &token_id, &1_000, &10, &0, &None, &None);
+    // trigger=500, topup=400, max_total=500 → second top-up clamps to 100
+    client.set_auto_topup(&employer, &id, &500, &400, &500);
+
+    // First withdraw: 60s → withdrawn=600 → remaining=400 < 500 → top up 400
+    env.ledger().with_mut(|l| l.timestamp += 60);
+    client.withdraw(&employee, &id);
+    let config = client.get_auto_topup_config(&id).unwrap();
+    assert_eq!(config.total_topped_up, 400, "first top-up should be 400");
+
+    // Second withdraw: remaining drops below trigger again → clamped to 100
+    env.ledger().with_mut(|l| l.timestamp += 40);
+    client.withdraw(&employee, &id);
+    let config2 = client.get_auto_topup_config(&id).unwrap();
+    assert_eq!(
+        config2.total_topped_up, 500,
+        "total_topped_up must stop at max_total"
+    );
+
+    // The last auto_topped_up event must report amount=100, total=500
+    let events = crate::test::all_events(&env);
+    let at_events: std::vec::Vec<Val> = events
+        .iter()
+        .filter(|(_, topics, _): &(_, SdkVec<Val>, Val)| {
+            *topics
+                == vec![
+                    &env,
+                    symbol_short!("v1").into_val(&env),
+                    symbol_short!("at_up").into_val(&env),
+                    id.into_val(&env),
+                ]
+        })
+        .map(|(_, _, data)| data)
+        .collect::<std::vec::Vec<Val>>();
+    assert_eq!(at_events.len(), 2, "expected 2 auto_topped_up events");
+    let (ev_amount, ev_total): (i128, i128) = at_events[1].into_val(&env);
+    assert_eq!(ev_amount, 100, "clamped top-up amount mismatch");
+    assert_eq!(ev_total, 500, "cumulative total mismatch");
+
+    // Third withdraw: cap fully exhausted → no further top-up
+    env.ledger().with_mut(|l| l.timestamp += 40);
+    client.withdraw(&employee, &id);
+    let config3 = client.get_auto_topup_config(&id).unwrap();
+    assert_eq!(config3.total_topped_up, 500, "cap must not be exceeded");
+}
+
+// -----------------------------------------------------------------------
 // auto_topped_up event carries correct amount and cumulative total
 // -----------------------------------------------------------------------
 
@@ -6075,6 +6177,35 @@ fn test_transfer_stream_happy_path() {
     // Index updated: id removed from old employer, added to new employer.
     assert!(!client.streams_by_employer(&employer).contains(id));
     assert!(client.streams_by_employer(&new_employer).contains(id));
+}
+
+/// SC-76: transfer_stream updates the EmployerStreams index for the old and
+/// new employer while leaving the token and timestamp indexes unchanged.
+#[test]
+fn test_transfer_stream_index_updates() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let new_employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    let id = client.create_stream(&employer, &employee, &token_id, &10_000, &10, &0, &None, &None);
+
+    // Snapshot the token and timestamp indexes before the transfer.
+    let token_index_before = client.get_streams_by_token(&token_id);
+    let timestamp_index_before = client.get_streams_by_timestamp();
+
+    client.transfer_stream(&employer, &id, &new_employer);
+
+    // Old employer no longer lists the stream; new employer does.
+    assert!(!client.streams_by_employer(&employer).contains(id));
+    assert!(client.streams_by_employer(&new_employer).contains(id));
+
+    // Token and timestamp indexes are unchanged by the transfer.
+    assert_eq!(client.get_streams_by_token(&token_id), token_index_before);
+    assert_eq!(client.get_streams_by_timestamp(), timestamp_index_before);
 }
 
 /// Transfer works on a Paused stream.
