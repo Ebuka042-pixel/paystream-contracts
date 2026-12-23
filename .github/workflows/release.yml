@@ -15,6 +15,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   STELLAR_CLI_VERSION: 27.0.0
+  CARGO_CYCLONEDX_VERSION: 0.5.7
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
@@ -49,6 +50,23 @@ jobs:
 
       - name: Build contracts
         run: stellar contract build
+
+      - name: Install cargo-cyclonedx
+        run: cargo install --locked cargo-cyclonedx@${{ env.CARGO_CYCLONEDX_VERSION }}
+
+      - name: Generate CycloneDX SBOM from Cargo.lock
+        run: |
+          set -euo pipefail
+          cargo cyclonedx --format json --spec-version 1.5 --override-filename sbom
+          # cargo-cyclonedx writes one SBOM per workspace member; merge/collect them
+          # into a single release SBOM at the repository root.
+          mkdir -p sbom
+          find . -name 'sbom.cdx.json' -not -path './target/*' -exec cp {} sbom/ \;
+          if [ -z "$(ls -A sbom 2>/dev/null)" ]; then
+            echo "::error::No SBOM generated from Cargo.lock"
+            exit 1
+          fi
+          ls -la sbom
 
       - name: Generate SHA256 checksums
         id: hash
@@ -92,6 +110,7 @@ jobs:
             target/wasm32-unknown-unknown/release/*.wasm
             target/wasm32-unknown-unknown/release/*.cosign.bundle
             target/wasm32-unknown-unknown/release/checksums.sha256
+            sbom/*.cdx.json
             benchmark-results/**
           generate_release_notes: false
 
@@ -194,6 +213,12 @@ jobs:
               --source-uri "github.com/${{ github.repository }}" \
               --source-tag "${{ github.ref_name }}"
           done
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-sbom
+          path: sbom/*.cdx.json
 
   publish-image:
     name: Publish container image to GHCR

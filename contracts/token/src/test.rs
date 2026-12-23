@@ -366,6 +366,45 @@ fn test_version_stored_on_initialize() {
     assert_eq!(client.version(), TOKEN_CONTRACT_VERSION);
 }
 
+/// Snapshot: `initialize` emits a `contract_version` event whose data carries
+/// the running contract version, so indexers can record it from events alone.
+#[test]
+fn test_initialize_emits_contract_version_event_snapshot() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    client.initialize(&admin, &1_000);
+
+    let events = env.events().all();
+    let (_, topics, data) = events.last().unwrap();
+    let expected_topics: Vec<Val> = vec![
+        &env,
+        Symbol::new(&env, "contract_version").into_val(&env),
+    ];
+    assert_eq!(topics, expected_topics);
+    let version: u32 = data.into_val(&env);
+    assert_eq!(version, TOKEN_CONTRACT_VERSION);
+}
+
+/// Snapshot: `migrate` emits a `contract_version` event stamped with the
+/// version the contract is running after the migration.
+#[test]
+fn test_migrate_emits_contract_version_event_snapshot() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    client.initialize(&admin, &1_000);
+    client.migrate(&admin, &0);
+
+    let events = env.events().all();
+    let (_, topics, data) = events.last().unwrap();
+    let expected_topics: Vec<Val> = vec![
+        &env,
+        Symbol::new(&env, "contract_version").into_val(&env),
+    ];
+    assert_eq!(topics, expected_topics);
+    let version: u32 = data.into_val(&env);
+    assert_eq!(version, TOKEN_CONTRACT_VERSION);
+}
+
 #[test]
 fn test_migrate_stamps_version_and_consumes_nonce() {
     let (env, client) = setup();
