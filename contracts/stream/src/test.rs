@@ -71,6 +71,81 @@ fn make_stream_params(env: &Env, token: &Address, count: u32) -> soroban_sdk::Ve
     params
 }
 
+/// TEST-43: a full 50-stream batch succeeds and returns IDs in parameter order.
+#[test]
+fn test_create_streams_batch_full_50_returns_ordered_ids() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    client.set_min_deposit(&admin, &0, &100);
+
+    let params = make_stream_params(&env, &token_id, 50);
+    let ids = client.create_streams_batch(&employer, &params);
+
+    assert_eq!(ids.len(), 50);
+    assert_eq!(client.stream_count(), 50);
+    for i in 0..50u32 {
+        let id = ids.get(i).unwrap();
+        assert_eq!(id, u64::from(i) + 1, "ids must be sequential in param order");
+        let stream = client.get_stream(&id);
+        assert_eq!(stream.employee, params.get(i).unwrap().employee);
+        assert_eq!(stream.deposit, 100);
+    }
+}
+
+/// TEST-43: a failing entry surfaces its zero-based index in the panic message.
+#[test]
+#[should_panic(expected = "stream[7]: E002")]
+fn test_create_streams_batch_failure_surfaces_stream_index() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    client.set_min_deposit(&admin, &0, &100);
+
+    let mut params = make_stream_params(&env, &token_id, 50);
+    // Entry 7 has a zero deposit, which trips the per-stream deposit check.
+    let mut bad = params.get(7).unwrap();
+    bad.deposit = 0;
+    params.set(7, bad);
+
+    client.create_streams_batch(&employer, &params);
+}
+
+/// TEST-43: a failing entry aborts the whole batch (no partial state, no transfer).
+#[test]
+fn test_create_streams_batch_is_atomic_on_failure() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+    let token = paystream_token::TokenContractClient::new(&env, &token_id);
+
+    client.initialize(&admin);
+    client.set_min_deposit(&admin, &0, &100);
+
+    let mut params = make_stream_params(&env, &token_id, 50);
+    let mut bad = params.get(49).unwrap();
+    bad.deposit = 0;
+    params.set(49, bad);
+
+    let balance_before = token.balance(&employer);
+    let result = client.try_create_streams_batch(&employer, &params);
+    assert!(result.is_err(), "batch with an invalid entry must fail");
+
+    assert_eq!(client.stream_count(), 0, "no stream may be persisted");
+    assert_eq!(
+        token.balance(&employer),
+        balance_before,
+        "no tokens may be escrowed on a failed batch"
+    );
+}
+
 /// SC-61: batch creation must honor each stream's low_balance_threshold.
 #[test]
 fn test_create_streams_batch_honors_per_stream_low_balance_threshold() {
@@ -3097,6 +3172,60 @@ fn test_archived_stream_index_queries_still_correct() {
     assert_eq!(s.employer, employer);
 }
 
+// ---------------------------------------------------------------------------
+// TEST-46 (#561) – archive_stream wait-period boundary
+// ---------------------------------------------------------------------------
+
+/// Archiving a closed stream is rejected just before `ARCHIVE_WAIT_PERIOD`
+/// elapses and succeeds exactly at the boundary; the archived stream stays
+/// readable via `get_stream` and its persistent entry is removed.
+#[test]
+fn test_archive_stream_wait_period_boundary() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    client.set_min_deposit(&admin, &0, &100);
+
+    let stream_id = client.create_stream(&employer, &employee, &token_id, &500, &10, &0, &None, &None);
+
+    // Exhaust the stream so it becomes eligible for archival.
+    env.ledger().with_mut(|l| l.timestamp += 100);
+    client.withdraw(&employee, &stream_id);
+    assert_eq!(client.get_stream(&stream_id).status, StreamStatus::Exhausted);
+
+    let ended_at = env.ledger().timestamp();
+    let wait = crate::storage::ARCHIVE_WAIT_PERIOD;
+
+    // One second before the wait period elapses: archiving must fail.
+    env.ledger().with_mut(|l| l.timestamp = ended_at + wait - 1);
+    let res = client.try_archive_stream(&employer, &stream_id);
+    assert_eq!(
+        res,
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            crate::types::ERR_ARCHIVE_TOO_EARLY
+        )))
+    );
+
+    // Exactly at the boundary: archiving succeeds.
+    env.ledger().with_mut(|l| l.timestamp = ended_at + wait);
+    client.archive_stream(&employer, &stream_id);
+
+    // The archived stream is still readable via get_stream.
+    let archived = client.get_stream(&stream_id);
+    assert_eq!(archived.status, StreamStatus::Exhausted);
+    assert_eq!(archived.employer, employer);
+    assert_eq!(archived.employee, employee);
+
+    // The persistent entry has been removed; the data now lives in temporary storage.
+    let key = crate::types::DataKey::Stream(stream_id);
+    assert!(!env.storage().persistent().has(&key));
+    assert!(env.storage().temporary().has(&key));
+}
+
 #[test]
 fn test_stream_count_by_token_multiple_tokens_and_batch() {
     use crate::types::StreamParams;
@@ -4404,6 +4533,41 @@ fn test_settle_stream_transitions_to_exhausted() {
         .any(|(_, topics, _)| topics == status_topics));
 }
 
+/// SC-73 regression: settling a fully-streamed stream at stop_time must credit
+/// `withdrawn` exactly once (== deposit), never double-count, and must not
+/// transfer more than the deposit to the recipient.
+#[test]
+fn test_settle_stream_no_double_count() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    client.set_min_deposit(&admin, &0, &100);
+
+    let now = env.ledger().timestamp();
+    let stop = now + 50;
+    // 500 tokens at 10/s over 50s → the whole deposit is streamed by stop_time.
+    let id = client.create_stream(&employer, &employee, &token_id, &500, &10, &stop, &None, &None);
+
+    // Settle exactly at stop_time: claimable == deposit == 500.
+    env.ledger().with_mut(|l| l.timestamp = stop);
+    client.settle_stream(&id);
+
+    let stream = client.get_stream(&id);
+    assert_eq!(stream.status, StreamStatus::Exhausted);
+    // SC-73: withdrawn must equal the deposit, not 2x the deposit.
+    assert_eq!(stream.withdrawn, 500);
+    assert_eq!(stream.withdrawn, stream.deposit);
+
+    // No extra transfer: recipient holds exactly the deposit, contract holds 0.
+    let token = paystream_token::TokenContractClient::new(&env, &token_id);
+    assert_eq!(token.balance(&employee), 500);
+    assert_eq!(token.balance(&client.address), 0);
+}
+
 /// settle_stream must panic if stop_time has not yet been reached.
 #[test]
 #[should_panic(expected = "stop_time not reached")]
@@ -4664,6 +4828,83 @@ fn test_expire_streams_batch_summary_event() {
             .iter()
             .any(|(_, topics, _)| *topics == expired_topics(id)));
     }
+}
+
+/// Issue #560 – expire_streams grace-period boundary.
+///
+/// Eligibility requires `now > stop_time + GRACE_PERIOD`, so a stream is still
+/// skipped at exactly `stop_time + GRACE_PERIOD` and expires one second later.
+#[test]
+fn test_expire_streams_grace_period_boundary() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    env.ledger().with_mut(|l| l.timestamp = 1_000_000);
+
+    let stop_time: u64 = 1_000_100;
+    let id = client.create_stream(&employer, &employee, &token_id, &100, &1, &stop_time, &None, &None);
+
+    // Clear claimable so only the grace-period boundary decides eligibility.
+    env.ledger().with_mut(|l| l.timestamp = stop_time + 1);
+    client.withdraw(&employee, &id);
+
+    // Exactly at stop_time + GRACE_PERIOD: not yet eligible, no state mutation.
+    env.ledger().with_mut(|l| l.timestamp = stop_time + crate::GRACE_PERIOD);
+    let mut ids = soroban_sdk::Vec::new(&env);
+    ids.push_back(id);
+    client.expire_streams(&admin, &0, &ids);
+    assert_eq!(client.admin_nonce(), 1);
+    assert_eq!(client.get_stream(&id).status, StreamStatus::Active);
+
+    // One second past the grace period: eligible and transitioned to Exhausted.
+    env.ledger().with_mut(|l| l.timestamp = stop_time + crate::GRACE_PERIOD + 1);
+    client.expire_streams(&admin, &1, &ids);
+    assert_eq!(client.admin_nonce(), 2);
+    assert_eq!(client.get_stream(&id).status, StreamStatus::Exhausted);
+}
+
+/// expire_streams skips active-only streams (no stop_time) and streams with
+/// claimable > 0, leaving their state untouched.
+#[test]
+fn test_expire_streams_skips_active_only_and_claimable() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    env.ledger().with_mut(|l| l.timestamp = 1_000_000);
+
+    // Active-only stream: no stop_time, so it can never expire.
+    let id_active_only = client.create_stream(&employer, &employee, &token_id, &10_000, &1, &0, &None, &None);
+
+    // Stream with claimable > 0 at expiry time (never withdrawn).
+    let stop_time: u64 = 1_000_100;
+    let id_claimable = client.create_stream(&employer, &employee, &token_id, &10_000, &1, &stop_time, &None, &None);
+
+    env.ledger().with_mut(|l| l.timestamp = stop_time + crate::GRACE_PERIOD + 1);
+
+    let mut ids = soroban_sdk::Vec::new(&env);
+    ids.push_back(id_active_only);
+    ids.push_back(id_claimable);
+    client.expire_streams(&admin, &0, &ids);
+
+    // Nonce is consumed even though every stream was skipped.
+    assert_eq!(client.admin_nonce(), 1);
+
+    // No state mutation on skip.
+    let s_active_only = client.get_stream(&id_active_only);
+    assert_eq!(s_active_only.status, StreamStatus::Active);
+    assert_eq!(s_active_only.stop_time, 0);
+
+    let s_claimable = client.get_stream(&id_claimable);
+    assert_eq!(s_claimable.status, StreamStatus::Active);
+    assert_eq!(s_claimable.stop_time, stop_time);
 }
 
 /// expire_streams with still-claimable tokens skips that stream.
