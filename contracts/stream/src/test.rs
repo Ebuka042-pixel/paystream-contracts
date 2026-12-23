@@ -229,6 +229,48 @@ fn test_linear_vest_cliff_delays_claimability() {
 }
 
 #[test]
+fn test_linear_vest_full_lifecycle_snapshot() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    let stream_id =
+        client.create_linear_vest(&employer, &employee, &token_id, &100_000, &100, &Some(20));
+
+    // Before cliff: nothing claimable.
+    env.ledger().with_mut(|ledger| ledger.timestamp += 19);
+    assert_eq!(client.claimable(&stream_id), 0);
+
+    // At cliff: accrual from start_time is released.
+    env.ledger().with_mut(|ledger| ledger.timestamp += 1);
+    assert_eq!(client.claimable(&stream_id), 20_000);
+
+    // Withdraw at cliff.
+    let withdrawn = client.withdraw(&employee, &stream_id);
+    assert_eq!(withdrawn, 20_000);
+    assert_eq!(client.get_stream(&stream_id).withdrawn, 20_000);
+
+    // Pause mid-vest, then resume: pause time shifts the vest end.
+    env.ledger().with_mut(|ledger| ledger.timestamp += 30);
+    client.pause_stream(&employer, &stream_id, &None);
+    env.ledger().with_mut(|ledger| ledger.timestamp += 25);
+    client.resume_stream(&employer, &stream_id);
+
+    // Accrual resumes from the pause point.
+    env.ledger().with_mut(|ledger| ledger.timestamp += 10);
+    assert_eq!(client.claimable(&stream_id), 10_000);
+
+    // Cancel and settle the remainder.
+    client.cancel_stream(&employer, &stream_id, &None);
+    let s = client.get_stream(&stream_id);
+    assert_eq!(s.status, StreamStatus::Cancelled);
+    assert_eq!(s.withdrawn, 30_000);
+}
+
+#[test]
 fn test_cancel_linear_vest_refunds_unvested_grant() {
     let (env, client) = setup();
     let admin = Address::generate(&env);
@@ -2531,6 +2573,94 @@ fn test_withdraw_all_caps_at_batch_limit_and_reports_remaining() {
     let (amounts3, remaining3) = client.withdraw_all(&employee);
     assert_eq!(amounts3.len(), 0);
     assert_eq!(remaining3, 0);
+}
+
+/// SC-58 / TEST-42: withdraw_all over 50+ streams with mixed statuses.
+/// Eligible (Active) streams are withdrawn; Cancelled and Paused streams are
+/// skipped, and the batch cap still bounds the work per call.
+#[test]
+fn test_withdraw_all_mixed_status_over_50_streams() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    client.set_min_deposit(&admin, &0, &100);
+
+    // 60 streams: every third is cancelled, every third (offset 1) is paused,
+    // the rest stay Active. All have rate 1/s.
+    let mut active_ids = soroban_sdk::Vec::new(&env);
+    let mut cancelled_ids = soroban_sdk::Vec::new(&env);
+    let mut paused_ids = soroban_sdk::Vec::new(&env);
+    for i in 0..60u32 {
+        let id = client.create_stream(
+            &employer,
+            &employee,
+            &token_id,
+            &10_000,
+            &1,
+            &0,
+            &None,
+            &None,
+        );
+        if i % 3 == 0 {
+            cancelled_ids.push_back(id);
+        } else if i % 3 == 1 {
+            paused_ids.push_back(id);
+        } else {
+            active_ids.push_back(id);
+        }
+    }
+
+    env.ledger().with_mut(|l| l.timestamp += 50);
+
+    // Cancel and pause after 50s of accrual so those streams hold claimable
+    // tokens that must NOT be paid out by withdraw_all.
+    for id in cancelled_ids.iter() {
+        client.cancel_stream(&employer, &id);
+    }
+    for id in paused_ids.iter() {
+        client.pause_stream(&employer, &id, &None);
+    }
+
+    env.ledger().with_mut(|l| l.timestamp += 50);
+
+    // Drain in batches until nothing remains.
+    let mut total_withdrawn = 0u32;
+    let mut rounds = 0u32;
+    loop {
+        let (amounts, remaining) = client.withdraw_all(&employee);
+        assert!(amounts.len() <= 50, "batch cap must be respected");
+        for amount in amounts.iter() {
+            assert_eq!(amount, 100, "each active stream yields 100s * 1/s");
+        }
+        total_withdrawn += amounts.len();
+        rounds += 1;
+        if remaining == 0 {
+            break;
+        }
+        assert!(rounds < 10, "withdraw_all must converge");
+    }
+
+    // 20 active streams (i % 3 == 2) are eligible; 40 are skipped.
+    assert_eq!(active_ids.len(), 20);
+    assert_eq!(total_withdrawn, 20, "only active streams are withdrawn");
+
+    for id in active_ids.iter() {
+        let s = client.get_stream(&id);
+        assert_eq!(s.withdrawn, 100, "active stream must be fully withdrawn");
+        assert_eq!(client.claimable(&id), 0);
+    }
+    for id in cancelled_ids.iter() {
+        let s = client.get_stream(&id);
+        assert_eq!(s.withdrawn, 0, "cancelled stream must be skipped");
+    }
+    for id in paused_ids.iter() {
+        let s = client.get_stream(&id);
+        assert_eq!(s.withdrawn, 0, "paused stream must be skipped");
+    }
 }
 
 /// Partial claimable: some streams have tokens, some do not (e.g. one was
@@ -6349,6 +6479,116 @@ fn test_transfer_stream_linear_vest_indexes_consistent() {
     assert!(client
         .streams_by_employer_paginated(&employer, &None, &50)
         .is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// TEST-40 (#555): snapshot tests for split-stream beneficiary distribution
+// math. Each test creates a split stream, withdraws, and asserts that the
+// per-beneficiary payouts reconcile exactly to the withdrawn amount.
+// ---------------------------------------------------------------------------
+
+/// Build a split stream with the given basis-point shares and withdraw `amount`
+/// worth of accrual, returning the per-beneficiary token balances.
+fn split_withdraw_balances(shares: &[u32], amount: i128) -> std::vec::Vec<i128> {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, employer, token_id, _admin) = setup(&env);
+    let token = token::Client::new(&env, &token_id);
+
+    let mut beneficiaries = Vec::new(&env);
+    let mut addrs = std::vec::Vec::new();
+    for (i, bp) in shares.iter().enumerate() {
+        let addr = Address::generate(&env);
+        beneficiaries.push_back(SplitBeneficiary {
+            address: addr.clone(),
+            basis_points: *bp,
+        });
+        addrs.push(addr);
+        let _ = i;
+    }
+
+    // rate = amount per second, so withdrawing after 1 second yields `amount`.
+    let id = client.create_split_stream(
+        &employer,
+        &token_id,
+        &amount,
+        &amount,
+        &0,
+        &beneficiaries,
+        &None,
+    );
+
+    env.ledger().with_mut(|l| l.timestamp += 1);
+    client.withdraw(&id);
+
+    let mut out = std::vec::Vec::new();
+    for addr in addrs.iter() {
+        out.push(token.balance(addr));
+    }
+    out
+}
+
+/// Assert the per-beneficiary payouts sum to the withdrawn amount and that
+/// each payout is the floor of `amount * bp / 10000` (remainder stays in the
+/// contract, never over-paid).
+fn assert_split_reconciles(shares: &[u32], amount: i128) {
+    let balances = split_withdraw_balances(shares, amount);
+    let mut total: i128 = 0;
+    for (i, bp) in shares.iter().enumerate() {
+        let expected = amount * (*bp as i128) / 10_000;
+        assert_eq!(balances[i], expected, "beneficiary {i} payout mismatch");
+        total += balances[i];
+    }
+    assert!(
+        total <= amount,
+        "payouts {total} must not exceed withdrawn {amount}"
+    );
+    // Rounding dust is bounded by the number of beneficiaries.
+    assert!(
+        amount - total < shares.len() as i128,
+        "rounding dust too large: {}",
+        amount - total
+    );
+}
+
+#[test]
+fn test_split_withdraw_two_beneficiaries_snapshot() {
+    // 50/50 split of an even amount reconciles exactly.
+    assert_split_reconciles(&[5_000, 5_000], 1_000_000);
+}
+
+#[test]
+fn test_split_withdraw_three_beneficiaries_snapshot() {
+    // 33.33/33.33/33.34 split.
+    assert_split_reconciles(&[3_333, 3_333, 3_334], 1_000_000);
+}
+
+#[test]
+fn test_split_withdraw_twenty_beneficiaries_snapshot() {
+    // 20 equal 5% shares.
+    let shares = [500u32; 20];
+    assert_split_reconciles(&shares, 1_000_000);
+}
+
+#[test]
+fn test_split_withdraw_odd_basis_points_rounding_snapshot() {
+    // Odd basis points that do not divide evenly: 1/9999 and 3333/3333/3334.
+    assert_split_reconciles(&[1, 9_999], 1);
+    assert_split_reconciles(&[3_333, 3_333, 3_334], 7);
+    assert_split_reconciles(&[1, 1, 1, 9_997], 3);
+}
+
+#[test]
+fn test_split_withdraw_rounding_dust_reconciles_snapshot() {
+    // 3-way split of 1 token: floors to 0/0/0, dust of 1 stays in contract.
+    let balances = split_withdraw_balances(&[3_333, 3_333, 3_334], 1);
+    assert_eq!(balances, std::vec![0, 0, 0]);
+    // 3-way split of 2 tokens: floors to 0/0/0, dust of 2.
+    let balances = split_withdraw_balances(&[3_333, 3_333, 3_334], 2);
+    assert_eq!(balances, std::vec![0, 0, 0]);
+    // 3-way split of 3 tokens: floors to 0/0/1, dust of 2.
+    let balances = split_withdraw_balances(&[3_333, 3_333, 3_334], 3);
+    assert_eq!(balances, std::vec![0, 0, 1]);
 }
 
 /// Transferring a split stream leaves the beneficiary employee indexes intact
