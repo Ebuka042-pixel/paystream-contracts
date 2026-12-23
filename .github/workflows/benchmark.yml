@@ -22,8 +22,11 @@ env:
   # baseline value by more than this factor.
   TOLERANCE: "1.10"
 
-jobs:
-  benchmark:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:benchmark:
     name: Gas regression check
     runs-on: ubuntu-latest
     # Required CI gate: a regression in any benchmark (including the 50-stream

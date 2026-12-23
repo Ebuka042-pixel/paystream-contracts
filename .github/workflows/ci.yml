@@ -16,8 +16,11 @@ env:
   CARGO_TERM_COLOR: always
   STELLAR_CLI_VERSION: 27.0.0
 
-jobs:
-  test:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:test:
     name: Build & Test (${{ matrix.toolchain }})
     runs-on: ubuntu-latest
     # Nightly failures are reported but do not block the workflow.
