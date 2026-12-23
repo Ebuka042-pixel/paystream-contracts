@@ -16,6 +16,8 @@ PayStream lets employers stream salaries to employees in real-time, per-second. 
 >
 > **Deploying the dashboard?** Follow the **[Dashboard Deployment Guide](docs/dashboard-deployment.md)** for Vercel and self-hosted Node setups.
 
+**Product/design docs:** [mobile research](docs/mobile-stream-tracking-research.md), [webhook subscriptions](docs/webhook-subscription-management.md), [tax/compliance export](docs/compliance-tax-reporting-export.md), [read-only share links](docs/read-only-stream-share-links.md).
+
 ---
 
 - **CI quality gates** — interface diff, coverage floor, fuzz cadence/corpus, and benchmark regression checks: [docs/ci.md](docs/ci.md)
