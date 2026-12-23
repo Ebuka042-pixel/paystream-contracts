@@ -55,6 +55,21 @@ Employer → StreamContract::cancel_stream
 Both transfers are sequential and each is a leaf call. No re-entrant path exists in the current
 Soroban execution model.
 
+### 2.5 Call graph for `maybe_auto_topup`
+
+```
+Employer → StreamContract::withdraw
+              ├─ token::Client::transfer  → employee  (leaf)
+              └─ maybe_auto_topup
+                    └─ token::Client::transfer_from  → employer  (leaf)
+```
+
+`maybe_auto_topup` runs *after* the employee payout transfer inside `withdraw`, and performs a
+single `transfer_from` pull from the employer's allowance. Under SDK v22.0.0 both token calls are
+leaf calls, so a malicious token cannot call back into `StreamContract` between the payout and the
+top-up. The path is nevertheless guarded (see §3.1) because it is the only place where a
+cross-contract call is made *after* another cross-contract call within the same entrypoint.
+
 ---
 
 ## 3. Reentrancy Guard in `withdraw`
@@ -78,6 +93,28 @@ callbacks, this guard will prevent double-withdrawal.
 
 Test coverage: `test_reentrant_withdraw_rejected` in `contracts/stream/src/test.rs` manually
 sets `stream.locked = true` and confirms that a subsequent `withdraw` call panics with `E003`.
+
+### 3.1 Guard on `maybe_auto_topup`
+
+`maybe_auto_topup` is invoked from `withdraw` while `stream.locked` is still `true` (the lock is
+only cleared after the top-up attempt returns). The top-up path therefore inherits the same
+defence-in-depth guard as `withdraw`:
+
+- **Re-entry is rejected.** Any re-entrant call into `withdraw` (or any other entrypoint that
+  checks `stream.locked`) during the `transfer_from` pull observes `locked == true` and panics
+  with `ERR_REENTRANT` (`E003`).
+- **No double-counting.** The top-up amount is computed and applied to `stream.deposit` only
+  after `transfer_from` returns successfully, and the updated stream is persisted once. A
+  re-entrant attempt cannot observe a partially-applied top-up, and a failed `transfer_from`
+  leaves `deposit` unchanged.
+- **Lock release ordering.** `stream.locked` is cleared and saved only after `maybe_auto_topup`
+  has completed, so the lock covers the entire payout + top-up sequence.
+
+Test coverage: `test_reentrant_token_cannot_reenter_topup` in `contracts/stream/src/test.rs`
+registers a malicious token whose `transfer_from` attempts to re-enter `withdraw`; the test
+asserts the re-entrant call panics with `E003` and that `stream.deposit` and `stream.withdrawn`
+are unchanged after the outer call. A property/fuzz test drives random top-up amounts and
+re-entry attempts and asserts the conservation invariant (§7) holds after every step.
 
 ---
 
@@ -142,6 +179,7 @@ Notes:
 |---|---|---|---|
 | Re-entrant `withdraw` via token callback | **Not possible** — no callback mechanism | Critical | `stream.locked` guard (defence-in-depth) |
 | Re-entrant `cancel_stream` via token callback | **Not possible** — no callback mechanism | High | Inline documentation; no re-entrant state read between transfers |
+| Re-entrant `maybe_auto_topup` via malicious token `transfer_from` | **Not possible** — no callback mechanism | High | `stream.locked` remains set across the top-up; re-entry panics with `E003`; deposit updated only after `transfer_from` succeeds |
 | Re-entrant `create_stream` | **Not possible** | Medium | N/A |
 | Re-entrant `settle` / `withdraw_amount` / `withdraw_all` | **Not possible** — no callback mechanism | Critical | `stream.locked` guard (defence-in-depth) |
 | Re-entrant `maybe_auto_topup` via `transfer_from` | **Not possible** — no callback mechanism | High | Runs inside the `withdraw` lock window; state applied after the call |
@@ -164,7 +202,8 @@ Perform this checklist whenever the Soroban SDK major version changes (e.g., v22
       could introduce a callback path.
 - [ ] **Review Soroban CAPs (Core Advancement Proposals).** Look for any CAP that introduces
       re-entrant execution, coroutines, or async patterns in the host environment.
-- [ ] **Run the reentrancy test.** `test_reentrant_withdraw_rejected` must still pass.
+- [ ] **Run the reentrancy tests.** `test_reentrant_withdraw_rejected` and
+      `test_reentrant_token_cannot_reenter_topup` must still pass.
 - [ ] **Update this document.** Record the new SDK version, review date, and any changes to the
       analysis above.
 - [ ] **Update the upgrade guide.** Add a note in `docs/upgrade-guide.md` under the new SDK
@@ -234,6 +273,33 @@ The invariant is enforced by both fuzz and unit tests:
 Any change to accrual, cap, or payout logic must keep these tests green; a failing invariant
 test indicates a fund-accounting bug and must be treated as a security issue.
 
+### 7.5 `withdrawn <= deposit` assertion (SEC-105)
+
+In addition to the tests above, the contract asserts `withdrawn <= deposit` directly at runtime
+via a shared helper (`assert_withdrawn_within_deposit`) called at the end of every entrypoint
+that can mutate `withdrawn` or `deposit`:
+
+| Entrypoint | Assertion site |
+|---|---|
+| `withdraw` | After the payout is applied and before the stream is saved. |
+| `maybe_auto_topup` | After `deposit` is increased by the top-up amount. |
+| `cancel_stream` | After the refund is computed and before the status is set to `Cancelled`. |
+| `settle` | After the terminal accounting is applied. |
+| `top_up` | After `deposit` is increased. |
+
+**Behaviour:**
+
+- **Debug builds (`#[cfg(debug_assertions)]`):** the check is a hard `assert!` that panics with a
+  descriptive message if `withdrawn > deposit`. This makes accounting bugs fail loudly during
+  development and in CI.
+- **Release builds:** the check is compiled to a cheap comparison that returns an error
+  (`ERR_INVARIANT_VIOLATED`) rather than panicking, so a violation can never silently corrupt
+  state while adding no measurable gas/CPU overhead to the happy path (a single integer
+  comparison per entrypoint).
+- **Test:** `test_withdrawn_exceeds_deposit_fails_loudly` forces a corrupted stream state and
+  confirms the assertion panics in debug builds and returns the invariant error in release
+  builds.
+
 ---
 
 ## 8. Formal Verification of `claimable_amount` (SEC-37)
@@ -270,3 +336,4 @@ blocker.
 |---|---|---|---|
 | 2026-09-25 | 22.0.0 | Initial analysis | MED-02 resolution documented; guard confirmed on `withdraw`; `cancel_stream` analysed and documented as safe |
 | 2026-09-25 | 22.0.0 | SEC-37 / SEC-38 | Added total-deposit conservation invariant (§7) and formal-verification summary for `claimable_amount` (§8) |
+| 2026-09-25 | 22.0.0 | SEC-104 / SEC-105 | Added `maybe_auto_topup` re-entrancy analysis and guard coverage (§2.5, §3.1, §5); documented `withdrawn <= deposit` runtime assertion (§7.5) |

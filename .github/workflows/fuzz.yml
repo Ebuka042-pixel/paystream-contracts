@@ -13,11 +13,8 @@ concurrency:
   group: fuzz-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-
-jobs:fuzz:
+jobs:
+  fuzz:
     name: Proptest fuzz claimable
     runs-on: ubuntu-latest
     env:
@@ -50,26 +47,38 @@ jobs:fuzz:
           restore-keys: |
             ${{ runner.os }}-proptest-corpus-
 
-      - name: Run proptest fuzz (${{ env.PROPTEST_CASES }} iterations) — claimable
+      - name: Run proptest fuzz (${{ env.PROPTEST_CASES }} iterations) â€” claimable
         run: cargo test --package paystream-stream-fuzz --bin fuzz_claimable
 
-      - name: Run proptest fuzz (${{ env.PROPTEST_CASES }} iterations) — withdraw
+      - name: Run proptest fuzz (${{ env.PROPTEST_CASES }} iterations) â€” withdraw
         run: cargo test --package paystream-stream-fuzz --bin fuzz_withdraw
 
-      - name: Run proptest fuzz (${{ env.PROPTEST_CASES }} iterations) — create_stream
+      - name: Run proptest fuzz (${{ env.PROPTEST_CASES }} iterations) â€” create_stream
         run: cargo test --package paystream-stream-fuzz --bin fuzz_create_stream
 
-      - name: Run proptest fuzz (${{ env.PROPTEST_CASES }} iterations) — transfer_receipt + withdraw_all
+      - name: Run proptest fuzz (${{ env.PROPTEST_CASES }} iterations) â€” transfer_receipt + withdraw_all
         run: cargo test --package paystream-stream-fuzz --bin fuzz_transfer_withdraw_all
 
-      - name: Run proptest fuzz (${{ env.PROPTEST_CASES }} iterations) — admin nonce
+      - name: Run proptest fuzz (${{ env.PROPTEST_CASES }} iterations) â€” admin nonce
         run: cargo test --package paystream-stream-fuzz --bin fuzz_admin_nonce
 
-      - name: Run proptest property — linear vest pause/resume accrual (SC-118)
+      - name: Run proptest property â€” linear vest pause/resume accrual (SC-118)
         timeout-minutes: 5
         env:
           PROPTEST_SEED: "0"
         run: cargo test --package paystream-stream-fuzz --bin prop_linear_vest_pause_resume
+
+      - name: Run proptest fuzz â€” split-stream beneficiary math (SC-117)
+        timeout-minutes: 10
+        env:
+          PROPTEST_SEED: "0"
+        run: cargo test --package paystream-stream-fuzz --bin fuzz_split_stream
+
+      - name: Run proptest fuzz â€” withdraw re-entrancy / auto top-up guard (SC-104)
+        timeout-minutes: 10
+        env:
+          PROPTEST_SEED: "0"
+        run: cargo test --package paystream-stream-fuzz --bin fuzz_withdraw_reentrancy
 
       - name: Upload proptest corpus
         if: always()
