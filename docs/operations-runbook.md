@@ -313,6 +313,80 @@ The indexer test suite covers:
 - **Restart mid-stream** — a fresh process resumes from the persisted high-water-mark with no loss.
 - **Out-of-order delivery** — events delivered out of order are stored once and the high-water-mark advances monotonically.
 
+## 7. Branch protection audit and remediation
+
+The `branch-protection-audit` CI job runs `scripts/audit-branch-protection.sh` on every pull request and push to `main`. It is a **read-only** check: it never mutates repository settings. It fails the workflow when `main` protection drifts from the policy (missing required status checks, missing review requirements, or protection disabled).
+
+### 7.1 Run the audit locally
+
+```bash
+# Requires an authenticated gh CLI with repo read access
+export REPO=owner/repo
+export BRANCH=main
+
+bash scripts/audit-branch-protection.sh
+```
+
+The script prints a drift report and exits non-zero if any policy rule is violated.
+
+### 7.2 Interpreting the drift report
+
+Each line of the report is one policy assertion:
+
+| Output | Meaning | Action |
+|---|---|---|
+| `OK required check: <name>` | The check is required on `main` | None |
+| `DRIFT missing required check: <name>` | The check is not in the required list | Add it (see 7.3) |
+| `DRIFT branch not protected` | No protection rule exists for `main` | Apply the full policy (see 7.3) |
+| `DRIFT required reviews < n` | Fewer approving reviews required than policy | Raise the review count |
+| `DRIFT force pushes allowed` | Force pushes are permitted on `main` | Disable force pushes |
+| `DRIFT deletions allowed` | Branch deletion is permitted | Disable deletions |
+
+A non-zero exit code always means at least one `DRIFT` line was reported.
+
+### 7.3 Remediation
+
+Re-apply the canonical policy with the setup script (idempotent — safe to re-run):
+
+```bash
+bash scripts/setup-branch-protection.sh
+```
+
+If only the `main` branch needs to be re-protected (for example after the branch was recreated), use:
+
+```bash
+bash scripts/protect-main.sh
+```
+
+After remediation, re-run the audit locally to confirm the report is clean, then re-run the `branch-protection-audit` job (or push an empty commit / re-trigger the workflow) so the check goes green. Do **not** hand-edit protection rules in the GitHub UI — the scripts are the source of truth and the audit compares against them.
+
+## 8. Container image scanning (Trivy)
+
+The `trivy-image-scan` workflow builds the Docker **runtime stage** image and scans it with [Trivy](https://github.com/aquasecurity/trivy). It runs on every pull request, on push to `main`, and on a weekly schedule (Mondays 03:00 UTC) to catch newly disclosed CVEs in unchanged images.
+
+### 8.1 What the scan enforces
+
+- The scan targets the final runtime stage only (not the builder stage).
+- The job **fails** on any `CRITICAL` or `HIGH` vulnerability with a fix available.
+- Results are uploaded as SARIF to the repository's **Security → Code scanning** tab.
+
+### 8.2 Reviewing findings
+
+1. Open **Security → Code scanning alerts** and filter by tool `Trivy`.
+2. Each alert lists the package, installed version, fixed version, and CVE ID.
+3. Prefer fixing: bump the base image tag or the affected dependency and let the workflow re-run.
+
+### 8.3 Waiving a finding
+
+Waive only when no fix exists or the vulnerable path is not reachable at runtime. Add an entry to `.trivyignore` with the CVE ID, an expiry date, and a justification comment:
+
+```text
+# CVE-2024-00000 — no upstream fix yet; not reachable (no TLS server in runtime image). Expires 2025-01-31.
+CVE-2024-00000 exp:2025-01-31
+```
+
+Open a tracking issue for every waiver and remove the entry once a fixed image is available. Expired waivers are treated as failures by the scan.
+
 ## Common errors and recovery
 
 | Error | Cause | Recovery |
