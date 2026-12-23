@@ -393,6 +393,10 @@ pub enum SettleAuthMode {
 }
 
 /// Pending upgrade proposal for the time-lock upgrade mechanism (SEC-02).
+///
+/// Also records the hash of the WASM that was last executed so that
+/// [`crate::StreamContract::migrate`] can verify the running WASM hash
+/// against the proposed hash (SEC-50).
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct PendingUpgrade {
@@ -449,6 +453,10 @@ pub enum DataKey {
     AdminNonce,
     /// Contract-wide pause flag.
     Paused,
+    /// Circuit-breaker configuration (SEC-52): `CircuitBreakerConfig`.
+    CircuitBreakerConfig,
+    /// Circuit-breaker trip counter (SEC-52): number of automatic trips so far.
+    CircuitBreakerTrips,
     /// Pending admin for two-step admin transfer.
     PendingAdmin,
     /// Nonce bound to the pending admin proposal (front-running protection).

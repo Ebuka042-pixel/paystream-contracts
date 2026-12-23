@@ -1286,3 +1286,87 @@ fn test_emergency_drain_full_flow() {
     assert!(client.pending_emergency_drain().is_none());
     assert!(!env.events().all().is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// SEC-49 – emergency drain regression coverage (SEC-03)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_emergency_drain_propose_pause_drain_balances() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, signers) = setup_multisig(&env);
+    let recipient = Address::generate(&env);
+    let approvals = vec![&env, signers.get(0).unwrap(), signers.get(1).unwrap()];
+
+    // Seed the contract itself with a balance so the drain moves real funds.
+    let contract = client.address.clone();
+    client.mint_multisig(&admin, &contract, &500, &1, &approvals);
+    assert_eq!(client.balance(&contract), 500);
+
+    env.ledger().with_mut(|l| l.timestamp = 1_000);
+    client.pause_token(&admin, &2);
+    assert!(client.is_paused());
+
+    client.propose_emergency_drain(&admin, &3, &recipient, &approvals);
+    let pending = client.pending_emergency_drain().unwrap();
+    assert_eq!(pending.recipient, recipient);
+    assert_eq!(pending.unlock_time, 1_000 + 86_400);
+
+    env.ledger().with_mut(|l| l.timestamp = 1_000 + 86_400);
+    client.execute_emergency_drain(&admin, &4, &approvals);
+
+    assert_eq!(client.balance(&recipient), 500);
+    assert_eq!(client.balance(&contract), 0);
+    assert!(client.pending_emergency_drain().is_none());
+}
+
+#[test]
+#[should_panic(expected = "T007: token not paused")]
+fn test_emergency_drain_propose_rejected_when_not_paused() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, signers) = setup_multisig(&env);
+    let recipient = Address::generate(&env);
+    let approvals = vec![&env, signers.get(0).unwrap(), signers.get(1).unwrap()];
+    assert!(!client.is_paused());
+    client.propose_emergency_drain(&admin, &1, &recipient, &approvals);
+}
+
+#[test]
+#[should_panic(expected = "T008: no pending drain")]
+fn test_emergency_drain_replay_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, signers) = setup_multisig(&env);
+    let recipient = Address::generate(&env);
+    let approvals = vec![&env, signers.get(0).unwrap(), signers.get(1).unwrap()];
+
+    env.ledger().with_mut(|l| l.timestamp = 1_000);
+    client.pause_token(&admin, &1);
+    client.propose_emergency_drain(&admin, &2, &recipient, &approvals);
+    env.ledger().with_mut(|l| l.timestamp = 1_000 + 86_400);
+    client.execute_emergency_drain(&admin, &3, &approvals);
+
+    // Replaying the drain with a fresh nonce must fail: the proposal was cleared.
+    client.execute_emergency_drain(&admin, &4, &approvals);
+}
+
+#[test]
+#[should_panic(expected = "T004: invalid nonce")]
+fn test_emergency_drain_replay_rejected_with_stale_nonce() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, signers) = setup_multisig(&env);
+    let recipient = Address::generate(&env);
+    let approvals = vec![&env, signers.get(0).unwrap(), signers.get(1).unwrap()];
+
+    env.ledger().with_mut(|l| l.timestamp = 1_000);
+    client.pause_token(&admin, &1);
+    client.propose_emergency_drain(&admin, &2, &recipient, &approvals);
+    env.ledger().with_mut(|l| l.timestamp = 1_000 + 86_400);
+    client.execute_emergency_drain(&admin, &3, &approvals);
+
+    // Replaying the exact same call (same nonce) must be rejected.
+    client.execute_emergency_drain(&admin, &3, &approvals);
+}
