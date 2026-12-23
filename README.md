@@ -42,6 +42,15 @@ The indexer and API are not testnet-only. The active network is chosen by enviro
 
 See the [operations runbook](docs/operations.md) for the full list of network environment variables and step-by-step instructions for switching networks.
 
+## Reproducible builds
+
+Release WASM builds are reproducible from a clean checkout using pinned toolchain/CLI settings. See [docs/reproducible-builds.md](docs/reproducible-builds.md).
+
+## Bounties
+
+- Claim/process: [docs/bounty-workflow.md](docs/bounty-workflow.md)
+- Rules and active tracks: [docs/bounties.md](docs/bounties.md)
+
 ## Indexer Backfill & Catch-Up
 
 The indexer supports two historical modes alongside live streaming:
@@ -55,6 +64,10 @@ Progress is observable and resumable: the high-water mark is persisted, so an in
 =======
 
 ## Architecture
+
+![PayStream architecture diagram showing employer/employee, stream and token contracts, indexer/API, dashboard, and Stellar Soroban network](docs/architecture.svg)
+
+*Diagram source (editable): [docs/architecture.svg](docs/architecture.svg)*
 
 Solid arrows are contract calls made by each actor; dashed arrows are token transfers.
 
