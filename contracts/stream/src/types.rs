@@ -402,6 +402,28 @@ pub struct PendingUpgrade {
     pub unlock_time: u64,
 }
 
+/// Pending protocol fee change proposal for the time-lock fee mechanism (SEC-41).
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct PendingProtocolFee {
+    /// Proposed fee in basis points (0..=100).
+    pub fee_bps: u32,
+    /// Proposed treasury address receiving collected fees.
+    pub treasury: Address,
+    /// Earliest ledger timestamp at which `execute_protocol_fee` may run.
+    pub unlock_time: u64,
+}
+
+/// Pending minimum-deposit change for the timelocked `set_min_deposit` flow (SEC-42).
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct PendingMinDeposit {
+    /// New minimum deposit that will take effect once the timelock elapses.
+    pub amount: i128,
+    /// Earliest ledger timestamp at which `execute_min_deposit` may run.
+    pub unlock_time: u64,
+}
+
 /// Storage keys.
 #[contracttype]
 pub enum DataKey {
@@ -465,6 +487,8 @@ pub enum DataKey {
     LinearVestSchedule(u64),
     /// Pending WASM upgrade proposal (SEC-02).
     PendingUpgrade,
+    /// Pending protocol fee change proposal (SEC-41).
+    PendingProtocolFee,
     /// Timestamp at which a stream entered a terminal (Cancelled/Exhausted) state,
     /// used to enforce the 30-day archive waiting period.
     StreamEndedAt(u64),
