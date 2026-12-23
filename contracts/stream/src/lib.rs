@@ -2721,6 +2721,59 @@ impl StreamContract {
         events::stream_metadata_updated(&env, stream_id, metadata.len());
     }
 
+    /// Return the tag/category attached to a stream, if any (#607).
+    ///
+    /// Tags are stored in the stream's metadata map under the `tag` key
+    /// (SC-99), so they share the same bounded storage and validation rules.
+    /// Returns `None` when no tag was set.
+    ///
+    /// # Errors
+    /// - E015 if the stream does not exist
+    pub fn get_stream_tag(env: Env, stream_id: u64) -> Option<Symbol> {
+        load_stream(&env, stream_id).expect(ERR_STREAM_NOT_FOUND);
+        get_stream_metadata(&env, stream_id)
+            .and_then(|m| m.get(Symbol::new(&env, "tag")))
+    }
+
+    /// Set or clear the tag/category of a stream (#607).
+    ///
+    /// The tag is persisted in the stream's metadata map under the `tag` key
+    /// (SC-99). Passing `None` removes the tag while preserving any other
+    /// metadata entries. Only the stream's employer may update the tag.
+    ///
+    /// # Parameters
+    /// - `employer` — must match the stream's employer (requires auth)
+    /// - `stream_id` — ID of the stream to update
+    /// - `tag` — new tag symbol, or `None` to clear it
+    ///
+    /// # Errors
+    /// - E015 if the stream does not exist
+    /// - E018 if the caller is not the stream's employer
+    /// - Panics if the resulting metadata map exceeds the size cap
+    pub fn set_stream_tag(
+        env: Env,
+        employer: Address,
+        stream_id: u64,
+        tag: Option<Symbol>,
+    ) {
+        employer.require_auth();
+        let stream = load_stream(&env, stream_id).expect(ERR_STREAM_NOT_FOUND);
+        assert_eq!(stream.employer, employer, "{}", ERR_NOT_EMPLOYER);
+        let key = Symbol::new(&env, "tag");
+        let mut metadata = get_stream_metadata(&env, stream_id).unwrap_or_else(|| Map::new(&env));
+        match tag {
+            Some(value) => {
+                metadata.set(key, value);
+            }
+            None => {
+                metadata.remove(key);
+            }
+        }
+        validate_metadata(&Some(metadata.clone()));
+        set_stream_metadata(&env, stream_id, &metadata);
+        events::stream_metadata_updated(&env, stream_id, metadata.len());
+    }
+
     /// Return linear vest terms, or `None` for a payroll stream.
     pub fn get_linear_vest_schedule(env: Env, stream_id: u64) -> Option<LinearVestSchedule> {
         load_stream(&env, stream_id).expect(ERR_STREAM_NOT_FOUND);

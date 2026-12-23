@@ -218,10 +218,39 @@ pub struct StreamParams {
     /// starts from `cliff_time` once passed. Must be <= `stop_time` when both
     /// are set.
     pub cliff_time: Option<u64>,
+    /// Optional scheduled start timestamp (PROD-45). 0 means "start now".
+    /// Accrual begins at `start_time` (or the cliff, if later).
+    pub start_time: u64,
     /// Optional lifetime-withdrawable cap (SC-97). When set, the stream stops
     /// accruing/withdrawing once `withdrawn` reaches this value. `None` means
     /// no cap.
     pub max_withdrawable: Option<i128>,
+}
+
+/// Parameters of an existing stream, shaped for reuse as a template (PROD-46).
+///
+/// Returned by `clone_stream_params` so a client can prefill the create-stream
+/// form from an existing stream. `employee` is intentionally absent: the
+/// caller supplies a new employee when creating the cloned stream.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct CloneStreamParams {
+    /// SEP-41 token contract address.
+    pub token: Address,
+    /// Gross amount to fund the cloned stream.
+    pub deposit: i128,
+    /// Payroll rate in tokens per second; zero for linear vest streams.
+    pub rate_per_second: i128,
+    /// Hard stop timestamp, or 0 for no hard stop.
+    pub stop_time: u64,
+    /// Optional cliff timestamp (PROD-17).
+    pub cliff_time: Option<u64>,
+    /// Optional lifetime-withdrawable cap (SC-97).
+    pub max_withdrawable: Option<i128>,
+    /// Stream kind: payroll or linear vest.
+    pub stream_type: StreamType,
+    /// Linear vest schedule, present only for linear vest streams.
+    pub vest_schedule: Option<LinearVestSchedule>,
 }
 
 /// Single beneficiary in a split stream, with their share in basis points.
