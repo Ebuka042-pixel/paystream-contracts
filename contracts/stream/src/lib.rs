@@ -215,13 +215,16 @@ fn pay_recipients(env: &Env, stream: &Stream, amount: i128) -> Address {
                 index += 1;
                 let share = if index == count {
                     // Last beneficiary absorbs rounding dust.
-                    amount - distributed
+                    amount.saturating_sub(distributed)
                 } else {
-                    amount * benef.basis_points as i128 / 10_000
+                    amount
+                        .checked_mul(benef.basis_points as i128)
+                        .expect(ERR_OVERFLOW)
+                        / 10_000
                 };
                 if share > 0 {
                     token_client.transfer(&this, &benef.address, &share);
-                    distributed += share;
+                    distributed = distributed.checked_add(share).expect(ERR_OVERFLOW);
                 }
             }
             owner
@@ -247,13 +250,12 @@ fn maybe_auto_topup(env: &Env, stream: &mut Stream, now: u64) {
     if stream.stop_time > 0 && now >= stream.stop_time {
         return;
     }
-    let remaining = stream.deposit - stream.withdrawn;
+    let remaining = stream.deposit.saturating_sub(stream.withdrawn);
     if remaining >= config.trigger_threshold {
         return;
     }
-    let amount = config
-        .topup_amount
-        .min(config.max_total - config.total_topped_up);
+    let headroom = config.max_total.saturating_sub(config.total_topped_up);
+    let amount = config.topup_amount.min(headroom);
     if amount <= 0 {
         return;
     }
@@ -271,7 +273,10 @@ fn maybe_auto_topup(env: &Env, stream: &mut Stream, now: u64) {
     if stream.status == StreamStatus::Exhausted {
         stream.status = StreamStatus::Active;
     }
-    config.total_topped_up += amount;
+    config.total_topped_up = config
+        .total_topped_up
+        .checked_add(amount)
+        .expect(ERR_OVERFLOW);
     set_auto_topup(env, stream.id, &config);
     events::auto_topped_up(env, stream.id, amount, config.total_topped_up);
 }
