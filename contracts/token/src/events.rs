@@ -71,3 +71,11 @@ pub fn contract_version(env: &Env, version: u32) {
     env.events()
         .publish((symbol_short!("contract_ver"),), version);
 }
+
+/// `["metadata_set"]` → `(name, symbol, decimals)` — token metadata was updated.
+pub fn metadata_set(env: &Env, name: &soroban_sdk::String, symbol: &soroban_sdk::String, decimals: u32) {
+    env.events().publish(
+        (symbol_short!("metadata_set"),),
+        (name.clone(), symbol.clone(), decimals),
+    );
+}

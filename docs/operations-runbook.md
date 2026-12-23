@@ -35,7 +35,7 @@ Before dispatching, confirm:
 
 - [ ] The `mainnet-dry-run` job passed on the target tag
 - [ ] `MAINNET_RPC_URL`, `MAINNET_NETWORK_PASSPHRASE`, and the deployer identity secrets are set
-- [ ] The WASM hash matches the audited build
+- [ ] The WASM hash matches the audited build and the pinned value in `deploy/expected-hashes.txt` (see [WASM hash pinning](#wasm-hash-pinning))
 
 Then deploy and verify:
 
@@ -45,6 +45,45 @@ export STREAM_ID=<STREAM_CONTRACT_ID>
 
 stellar contract invoke --id "$STREAM_ID" --source "$ADMIN" --network "$NETWORK" -- version
 ```
+
+## 0.3 WASM hash pinning
+
+Testnet (and any scripted) deploys must never ship an unverified build artefact. `scripts/deploy-testnet.sh` computes the SHA256 of each built WASM before deploying and compares it against the pinned hashes in `deploy/expected-hashes.txt`. If any hash is missing or does not match, the script aborts with a clear error and nothing is deployed.
+
+### 0.3.1 Compute the hashes
+
+Build the contracts, then hash the release artefacts:
+
+```bash
+cargo build --release --target wasm32v1-none
+
+sha256sum \
+  target/wasm32v1-none/release/paystream_stream.wasm \
+  target/wasm32v1-none/release/paystream_factory.wasm
+```
+
+### 0.3.2 Update `deploy/expected-hashes.txt`
+
+`deploy/expected-hashes.txt` is the source of truth for the hashes the deploy script will accept. It is updated **as part of every release**, before the tag is pushed:
+
+1. Build from a clean checkout of the release commit.
+2. Run the `sha256sum` command above.
+3. Replace the corresponding lines in `deploy/expected-hashes.txt` (one `<sha256>  <wasm-file>` entry per contract).
+4. Commit the updated file and include it in the release PR.
+5. Re-run `scripts/deploy-testnet.sh` in dry-run mode to confirm the check passes.
+
+> Never edit `deploy/expected-hashes.txt` to match an artefact you did not build yourself. If the hash does not match, treat it as a potential supply-chain incident and investigate the build environment.
+
+### 0.3.3 How the deploy script verifies
+
+`scripts/deploy-testnet.sh` performs the following before any `stellar contract deploy` / `upload` call:
+
+1. Locates the built WASM artefacts in `target/wasm32v1-none/release/`.
+2. Computes the SHA256 of each artefact.
+3. Looks up the expected hash in `deploy/expected-hashes.txt`.
+4. Aborts with a non-zero exit code and an error naming the mismatched file if the hash is missing or differs.
+
+If you need to deploy a new build, update `deploy/expected-hashes.txt` first (section 0.3.2) — do not bypass the check.
 
 ## 1. Check admin nonce
 

@@ -319,3 +319,14 @@ pub fn stream_immutable(env: &Env, id: u64) {
     env.events()
         .publish((symbol_short!("v1"), symbol_short!("immut"), id), ());
 }
+
+/// Emitted by `pay_bonus` when the employer sends a one-time bonus to the
+/// stream's current receipt holder outside of the streaming rate (PROD-63).
+///
+/// Topics: `("v1", "bonus", stream_id)`; data: `(employer, recipient, amount)`.
+pub fn bonus_paid(env: &Env, stream_id: u64, employer: &Address, recipient: &Address, amount: i128) {
+    env.events().publish(
+        (symbol_short!("v1"), symbol_short!("bonus"), stream_id),
+        (employer.clone(), recipient.clone(), amount),
+    );
+}
