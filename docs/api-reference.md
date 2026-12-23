@@ -1444,6 +1444,13 @@ and recreating it. Set `new_stop_time` to `0` to make the stream indefinite. A
 nonzero timestamp cannot precede `last_withdraw_time`, so this operation cannot
 move the hard stop behind the stream's current accrual baseline.
 
+**Maximum extension (SC-111):** a nonzero `new_stop_time` must not be more than
+`MAX_STOP_TIME_OFFSET` (10 years = `315_360_000` seconds) after the current ledger
+timestamp. The cap is measured from *now* (not from the stream's start) and is
+inclusive: `now + 315_360_000` is accepted, `now + 315_360_001` fails with
+`ERR_STOP_TIME_TOO_FAR`. `0` (indefinite) is always allowed. This is the same cap
+`create_stream` applies.
+
 **Caller:** Employer
 
 | Parameter | Type | Description |
@@ -1458,7 +1465,8 @@ move the hard stop behind the stream's current accrual baseline.
 - Panics if stream not found
 - E017 if the stream is not Active
 - E018 if caller is not the stream's employer
-- E030 if nonzero `new_stop_time` is before `last_withdraw_time`
+- E039 if nonzero `new_stop_time` is before `last_withdraw_time`
+- E030 (`ERR_STOP_TIME_TOO_FAR`) if nonzero `new_stop_time` is more than 10 years after the current ledger time
 
 **Emitted event:** `stop_time_updated(stream_id, old_stop_time, new_stop_time)`
 
@@ -1491,7 +1499,8 @@ fails validation the whole batch reverts and no stop time is changed. A
 - Panics if any stream is not found
 - E017 if any stream is not Active
 - E018 if any stream does not belong to `employer`
-- E030 if any nonzero `new_stop_time` is before that stream's `last_withdraw_time`
+- E039 if any nonzero `new_stop_time` is before that stream's `last_withdraw_time`
+- E030 (`ERR_STOP_TIME_TOO_FAR`) if any nonzero `new_stop_time` is more than 10 years after the current ledger time
 
 **Emitted event:** one `stop_time_updated(stream_id, old_stop_time, new_stop_time)` per entry
 
@@ -3220,7 +3229,8 @@ Keep this table in sync with that file (see [CONTRIBUTING.md](../CONTRIBUTING.md
 | E029 | `ERR_BATCH_TOO_LARGE` | Batch contains more entries than the configured maximum batch size (default 50) | `create_streams_batch`, `cancel_streams_batch`, `pause_stream_batch`, `resume_stream_batch`, `get_streams_batch`, `claimable_batch` | Split the operation into batches no larger than the configured maximum (see `set_max_batch_size`) |
 | HTTP 401 | `unauthorized` (indexer) | Missing or revoked API key on a write/subscribe endpoint | Indexer write/subscribe endpoints | Issue a key via `POST /api-keys` and send it as `Authorization: Bearer <key>` |
 | HTTP 429 | `rate_limited` (indexer) | Token bucket exhausted for the key or IP | All indexer endpoints | Wait `Retry-After` seconds and retry with backoff |
-| E030 | `ERR_INVALID_STOP_TIME` | Nonzero stop time precedes last withdrawal | `update_stop_time` | Use 0 or a timestamp at/after `last_withdraw_time` |
+| E030 | `ERR_STOP_TIME_TOO_FAR` | Nonzero stop time is more than 10 years (`MAX_STOP_TIME_OFFSET`) from now | `create_stream`, `create_streams_batch`, `update_stop_time`, `update_stop_time_batch` | Use 0 or a timestamp at most `now + 315_360_000` |
+| E039 | `ERR_INVALID_STOP_TIME` | Nonzero stop time precedes last withdrawal | `update_stop_time`, `update_stop_time_batch` | Use 0 or a timestamp at/after `last_withdraw_time` |
 | E036 | `ERR_IMMUTABLE_STREAM` | Stream is immutable and cannot be cancelled or paused | `cancel_stream`, `cancel_streams_batch`, `pause_stream`, `pause_stream_batch` | Immutable streams (SC-77) can only end by exhausting their deposit; create a non-immutable stream if cancellation is required |
 | E037 | `ERR_INVALID_RATE_SCHEDULE` | Rate schedule is unsorted, contains a past timestamp, or has an out-of-range rate | `create_stream`, `set_rate_schedule` | Pass strictly ascending future timestamps with rates in `1..=1,000,000,000` |
 | E038 | `ERR_INVALID_MILESTONES` | Milestone schedule is empty, unsorted, or has non-monotonic / out-of-range fractions | `create_milestone_vest` | Pass ascending timestamps with cumulative fractions in `0..=10,000` |

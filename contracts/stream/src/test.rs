@@ -8721,3 +8721,85 @@ fn test_set_max_deposit_non_admin_rejected() {
     let attacker = Address::generate(&env2);
     client2.set_max_deposit(&attacker, &0, &1_000);
 }
+
+// ---------------------------------------------------------------------------
+// SC-111 (#479) – update_stop_time enforces MAX_STOP_TIME_OFFSET
+// ---------------------------------------------------------------------------
+
+fn setup_stop_time_cap_stream() -> (Env, StreamContractClient<'static>, Address, u64) {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    env.ledger().with_mut(|l| l.timestamp = 1_000);
+    let id = client.create_stream(&employer, &employee, &token, &10_000, &10, &0, &None, &None);
+    (env, client, employer, id)
+}
+
+/// A new stop_time exactly at now + MAX_STOP_TIME_OFFSET is accepted.
+#[test]
+fn test_update_stop_time_at_cap_is_accepted() {
+    let (_env, client, employer, id) = setup_stop_time_cap_stream();
+    let stop_time = 1_000 + crate::types::MAX_STOP_TIME_OFFSET;
+    client.update_stop_time(&employer, &id, &stop_time);
+    assert_eq!(client.get_stream(&id).stop_time, stop_time);
+}
+
+/// One second past the cap is rejected with ERR_STOP_TIME_TOO_FAR (E030).
+#[test]
+#[should_panic(expected = "E030")]
+fn test_update_stop_time_one_second_over_cap_is_rejected() {
+    let (_env, client, employer, id) = setup_stop_time_cap_stream();
+    client.update_stop_time(&employer, &id, &(1_000 + crate::types::MAX_STOP_TIME_OFFSET + 1));
+}
+
+/// u64::MAX must be rejected without overflowing.
+#[test]
+#[should_panic(expected = "E030")]
+fn test_update_stop_time_u64_max_is_rejected() {
+    let (_env, client, employer, id) = setup_stop_time_cap_stream();
+    client.update_stop_time(&employer, &id, &u64::MAX);
+}
+
+/// The cap moves with the ledger clock: a value at the cap now is too far earlier.
+#[test]
+fn test_update_stop_time_cap_is_relative_to_current_time() {
+    let (env, client, employer, id) = setup_stop_time_cap_stream();
+    env.ledger().with_mut(|l| l.timestamp = 5_000);
+    let stop_time = 5_000 + crate::types::MAX_STOP_TIME_OFFSET;
+    client.update_stop_time(&employer, &id, &stop_time);
+    assert_eq!(client.get_stream(&id).stop_time, stop_time);
+}
+
+/// 0 (indefinite) stays allowed.
+#[test]
+fn test_update_stop_time_zero_is_still_allowed() {
+    let (_env, client, employer, id) = setup_stop_time_cap_stream();
+    client.update_stop_time(&employer, &id, &0);
+    assert_eq!(client.get_stream(&id).stop_time, 0);
+}
+
+/// The batch variant applies the same cap, and a rejected entry reverts the batch.
+#[test]
+#[should_panic(expected = "E030")]
+fn test_update_stop_time_batch_over_cap_is_rejected() {
+    let (env, client, employer, id) = setup_stop_time_cap_stream();
+    let updates = stop_time_updates(
+        &env,
+        &[(id, 1_000 + crate::types::MAX_STOP_TIME_OFFSET + 1)],
+    );
+    client.update_stop_time_batch(&employer, &updates);
+}
+
+/// The batch variant accepts entries exactly at the cap.
+#[test]
+fn test_update_stop_time_batch_at_cap_is_accepted() {
+    let (env, client, employer, id) = setup_stop_time_cap_stream();
+    let stop_time = 1_000 + crate::types::MAX_STOP_TIME_OFFSET;
+    let updates = stop_time_updates(&env, &[(id, stop_time)]);
+    client.update_stop_time_batch(&employer, &updates);
+    assert_eq!(client.get_stream(&id).stop_time, stop_time);
+}

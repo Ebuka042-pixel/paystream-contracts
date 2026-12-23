@@ -230,7 +230,7 @@ To report a vulnerability, please **do not** open a public issue. Instead, email
 
 For encrypted reporting, use our PGP key (fingerprint published in [SECURITY.md](SECURITY.md)) or contact us via Signal at the number listed there.
 
-See [SECURITY.md](SECURITY.md) for the full disclosure policy and supported versions.
+See [SECURITY.md](SECURITY.md) for the full disclosure policy and supported versions. Bug-bounty scope, reward tiers, rules and payout process: [docs/bug-bounty.md](docs/bug-bounty.md). Release artifacts ship with verifiable [SLSA provenance](docs/slsa-provenance.md).
 
 ## Handsoff notes
 
