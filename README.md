@@ -18,6 +18,8 @@ PayStream lets employers stream salaries to employees in real-time, per-second. 
 
 ---
 
+- **CI quality gates** — interface diff, coverage floor, fuzz cadence/corpus, and benchmark regression checks: [docs/ci.md](docs/ci.md)
+
 ## Why PayStream?
 
 - **Real-time pay** — employees access earned wages any time, not just payday

@@ -8,6 +8,10 @@ on:
   schedule:
     - cron: '0 6 * * 1'
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   STELLAR_CLI_VERSION: 27.0.0
@@ -62,7 +66,7 @@ jobs:
         if: failure() && matrix.toolchain == 'nightly'
         run: |
           echo "::warning::Tests failed on nightly Rust (non-blocking)"
-          echo "⚠️ Nightly Rust build/tests failed (non-blocking)." >> "$GITHUB_STEP_SUMMARY"
+          echo "?? Nightly Rust build/tests failed (non-blocking)." >> "$GITHUB_STEP_SUMMARY"
 
   build-wasm:
     name: Build WASM
@@ -109,88 +113,21 @@ jobs:
             size=$(stat -c %s "$f")
             name=$(basename "$f")
             if [ "$size" -gt "$MAX" ]; then
-              state="❌ exceeds 128 KB"
+              state="? exceeds 128 KB"
               echo "::error file=$f::$name is $size bytes, exceeding the 128 KB limit"
               status=1
             elif [ "$size" -gt "$WARN" ]; then
-              state="⚠️ exceeds 100 KB"
+              state="?? exceeds 100 KB"
               echo "::warning file=$f::$name is $size bytes, approaching the 128 KB limit"
             else
-              state="✅ ok"
+              state="? ok"
             fi
             echo "| $name | $size | $((size / 1024)) | $state |" >> "$GITHUB_STEP_SUMMARY"
           done
           exit $status
 
-      - name: Check contract interface diff
-        run: |
-          WASM=target/wasm32-unknown-unknown/release/paystream_stream.wasm
-          BASELINE=contracts/stream/interface.json
-          GENERATED=$(mktemp)
-
-          if [ ! -f "$WASM" ]; then
-            echo "::error::Compiled WASM not found at $WASM"
-            exit 1
-          fi
-          if [ ! -f "$BASELINE" ]; then
-            echo "::error::Committed interface spec not found at $BASELINE"
-            exit 1
-          fi
-
-          stellar contract bindings json --wasm "$WASM" --output "$GENERATED"
-
-          if ! diff -u "$BASELINE" "$GENERATED"; then
-            {
-              echo "### ❌ Contract interface changed"
-              echo ""
-              echo "The public interface of the stream contract differs from the committed"
-              echo "baseline at \`$BASELINE\`. This is a breaking change for clients."
-              echo ""
-              echo "If the change is intentional, regenerate the baseline and commit it:"
-              echo ""
-              echo '```'
-              echo "stellar contract bindings json --wasm $WASM --output $BASELINE"
-              echo '```'
-              echo ""
-              echo "See CONTRIBUTING.md for details."
-            } >> "$GITHUB_STEP_SUMMARY"
-            echo "::error file=$BASELINE::Contract interface changed; see diff above and CONTRIBUTING.md"
-            exit 1
-          fi
-
-          echo "Contract interface matches committed baseline."
-
-      - name: Check SDK bindings drift
-        run: |
-          WASM=target/wasm32-unknown-unknown/release/paystream_stream.wasm
-          if [ ! -f "$WASM" ]; then
-            echo "::error::Compiled WASM not found at $WASM"
-            exit 1
-          fi
-          if [ ! -x scripts/check-interface.sh ]; then
-            echo "::error::scripts/check-interface.sh is missing or not executable"
-            exit 1
-          fi
-
-          if ! scripts/check-interface.sh; then
-            {
-              echo "### ❌ SDK bindings out of date"
-              echo ""
-              echo "The committed SDK bindings do not match \`contracts/stream/interface.json\`."
-              echo "Regenerate them and commit the result:"
-              echo ""
-              echo '```'
-              echo "scripts/check-interface.sh --update"
-              echo '```'
-              echo ""
-              echo "See CONTRIBUTING.md for details."
-            } >> "$GITHUB_STEP_SUMMARY"
-            echo "::error::SDK bindings drifted from interface.json; see CONTRIBUTING.md"
-            exit 1
-          fi
-
-          echo "SDK bindings match interface.json."
-=======
+      - name: Check contract interfaces and SDK bindings
+        run: scripts/check-interface.sh
 
       - name: Upload WASM artifacts
         uses: actions/upload-artifact@v7
