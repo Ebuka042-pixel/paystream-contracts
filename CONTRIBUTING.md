@@ -336,6 +336,7 @@ chore: bump soroban-sdk to 22.0.0
 Looking for tasks to contribute to?
 
 - **Bounty Program**: PayStream hosts open bounties with defined criteria for merged PRs. See [docs/bounties.md](docs/bounties.md) for active bounty categories, rules, and claiming instructions.
+- **Bounty Workflow**: Follow the canonical claim-to-payout flow in [docs/bounty-workflow.md](docs/bounty-workflow.md).
 - **Good First Issues**: If you are new to the codebase, check out issues tagged with [`good-first-issue`](https://github.com/veracindarella/paystream-contracts/issues?q=is%3Aissue+is%3Aopen+label%3Agood-first-issue).
 - **Roadmap**: See [docs/roadmap.md](docs/roadmap.md) for upcoming milestones and the issues each one depends on.
 

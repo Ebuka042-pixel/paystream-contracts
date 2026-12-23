@@ -61,3 +61,11 @@ pub fn emergency_drained(env: &Env, recipient: &Address, token: &Address, amount
         (token.clone(), amount),
     );
 }
+
+/// `["metadata_set"]` → `(name, symbol, decimals)` — token metadata was updated.
+pub fn metadata_set(env: &Env, name: &soroban_sdk::String, symbol: &soroban_sdk::String, decimals: u32) {
+    env.events().publish(
+        (symbol_short!("metadata_set"),),
+        (name.clone(), symbol.clone(), decimals),
+    );
+}

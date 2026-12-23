@@ -1,6 +1,6 @@
 # Upgrade Runbook: Contract WASM Upgrades
 
-Operational runbook for the time-locked `propose_upgrade` → `execute_upgrade` flow of the **stream** and **token** contracts. For Soroban SDK version bumps, see [upgrade-guide.md](upgrade-guide.md) and [soroban-sdk-upgrade.md](soroban-sdk-upgrade.md).
+Operational runbook for the time-locked `propose_upgrade` → `execute_upgrade` flow of the **stream** and **token** contracts. For Soroban SDK version bumps, see [upgrade-guide.md](upgrade-guide.md) and [soroban-sdk-upgrade.md](soroban-sdk-upgrade.md). For failed-upgrade detection, communication, and rollback, see [rollback-runbook.md](rollback-runbook.md).
 
 **Key constants**
 
@@ -28,6 +28,10 @@ nonce() { stellar contract invoke --id $ID --source $ADMIN --network $NET -- adm
 ```
 
 > All commands below were validated on a sandbox (local `stellar network container` + testnet) before being added here. Re-run them on testnet before mainnet.
+
+## Reproducible build prerequisite
+
+Before proposing/uploading a release WASM, confirm the artifact is reproducible from a clean checkout. Use [reproducible-builds.md](reproducible-builds.md) for pinned toolchain/CLI versions, build flags, checksums, and verification.
 
 ## Normal upgrade
 
@@ -100,7 +104,7 @@ Smoke tests (token contract): `name`, `symbol`, `decimals`, `total_supply`, and 
 
 ## Rollback
 
-> Full rollback procedure, decision tree, and incident comms: see **OPS-51** (rollback runbook). This section is the short form for the upgrade flow only.
+> Full rollback procedure, decision tree, and incident comms: see [rollback-runbook.md](rollback-runbook.md) (**OPS-51**). This section is the short form for the upgrade flow only.
 
 - **Before execution:** cancel. This clears `PendingUpgrade` and emits `upgrade_cancelled`.
   ```bash

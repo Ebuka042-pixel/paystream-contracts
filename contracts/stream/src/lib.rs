@@ -122,8 +122,9 @@ pub mod cancel_reason {
 }
 
 use types::{
-    AutoTopupConfig, PendingUpgrade, SplitBeneficiary,
-    ERR_ARCHIVE_TOO_EARLY, ERR_BELOW_MIN_DEPOSIT, ERR_INVALID_AUTO_TOPUP, ERR_INVALID_RATE, ERR_NO_AUTO_TOPUP, ERR_NO_PENDING_UPGRADE, ERR_STOP_TIME_PAST, ERR_STOP_TIME_TOO_FAR, ERR_STREAM_NOT_ENDED, ERR_UPGRADE_TIMELOCK_ACTIVE, ERR_ZERO_RATE,
+    AutoTopupConfig, CancelPreview, FormattedAmount, Payslip, PendingUpgrade, SplitBeneficiary,
+    StreamSummary,
+    ERR_ARCHIVE_TOO_EARLY, ERR_BELOW_MIN_DEPOSIT, ERR_BONUS_AMOUNT_ZERO, ERR_INVALID_AUTO_TOPUP, ERR_INVALID_RATE, ERR_NO_AUTO_TOPUP, ERR_NO_PENDING_UPGRADE, ERR_STOP_TIME_PAST, ERR_STOP_TIME_TOO_FAR, ERR_STREAM_NOT_ENDED, ERR_UPGRADE_TIMELOCK_ACTIVE, ERR_ZERO_RATE,
     DataKey, LinearVestSchedule, MAX_STOP_TIME_OFFSET, Stream, StreamParams, StreamStatus, StreamType,
     ERR_ADMIN_NOT_SET, ERR_BAD_PENDING_NONCE,
     ERR_BATCH_TOO_LARGE, ERR_CONTRACT_PAUSED, ERR_EMPTY_PARAMS, ERR_NEW_EMPLOYER_IS_EMPLOYEE, ERR_NOT_ADMIN,
@@ -138,7 +139,7 @@ use types::{
 use validate::{
     validate_cliff, validate_create_stream, validate_metadata, validate_rate,
     validate_split_beneficiaries, validate_top_up, validate_milestone_schedule,
-    validate_rate_schedule, validate_withdraw_to,
+    validate_rate_schedule, validate_stop_time_cap, validate_withdraw_to,
 };
 
 /// Maximum number of stream IDs returned by [`StreamContract::streams_expiring_before`].
@@ -214,13 +215,16 @@ fn pay_recipients(env: &Env, stream: &Stream, amount: i128) -> Address {
                 index += 1;
                 let share = if index == count {
                     // Last beneficiary absorbs rounding dust.
-                    amount - distributed
+                    amount.saturating_sub(distributed)
                 } else {
-                    amount * benef.basis_points as i128 / 10_000
+                    amount
+                        .checked_mul(benef.basis_points as i128)
+                        .expect(ERR_OVERFLOW)
+                        / 10_000
                 };
                 if share > 0 {
                     token_client.transfer(&this, &benef.address, &share);
-                    distributed += share;
+                    distributed = distributed.checked_add(share).expect(ERR_OVERFLOW);
                 }
             }
             owner
@@ -246,13 +250,12 @@ fn maybe_auto_topup(env: &Env, stream: &mut Stream, now: u64) {
     if stream.stop_time > 0 && now >= stream.stop_time {
         return;
     }
-    let remaining = stream.deposit - stream.withdrawn;
+    let remaining = stream.deposit.saturating_sub(stream.withdrawn);
     if remaining >= config.trigger_threshold {
         return;
     }
-    let amount = config
-        .topup_amount
-        .min(config.max_total - config.total_topped_up);
+    let headroom = config.max_total.saturating_sub(config.total_topped_up);
+    let amount = config.topup_amount.min(headroom);
     if amount <= 0 {
         return;
     }
@@ -270,7 +273,10 @@ fn maybe_auto_topup(env: &Env, stream: &mut Stream, now: u64) {
     if stream.status == StreamStatus::Exhausted {
         stream.status = StreamStatus::Active;
     }
-    config.total_topped_up += amount;
+    config.total_topped_up = config
+        .total_topped_up
+        .checked_add(amount)
+        .expect(ERR_OVERFLOW);
     set_auto_topup(env, stream.id, &config);
     events::auto_topped_up(env, stream.id, amount, config.total_topped_up);
 }
@@ -298,6 +304,8 @@ impl StreamContract {
     /// - Panics if `admin` auth fails (SDK-enforced; cannot be returned as `Error`)
     /// - [`Error::AlreadyInitialized`] if the contract has already been initialised
     pub fn initialize(env: Env, admin: Address) -> Result<(), Error> {
+        // SEC-51: on mainnet the admin must be a multisig account; the
+        // signer set and threshold are configured via `set_admin_signers`.
         if env.storage().instance().has(&DataKey::Admin) {
             return Err(Error::AlreadyInitialized);
         }
@@ -667,6 +675,9 @@ impl StreamContract {
         if let Some(schedule) = &rate_schedule {
             validate_rate_schedule(schedule);
         }
+
+        // SC-67: reject tokens not on the allowlist when it is enforced.
+        storage::assert_token_allowed(&env, &token_address);
 
         // SEC-24: enforce per-employer, per-ledger stream creation rate limit.
         check_and_increment_create_rate(&env, &employer, 1);
@@ -2032,7 +2043,10 @@ impl StreamContract {
     /// - E015 if the stream does not exist
     /// - E017 if the stream is not Active
     /// - E018 if the caller is not the stream's employer
-    /// - E030 if a nonzero `new_stop_time` precedes `last_withdraw_time`
+    /// - E039 if a nonzero `new_stop_time` precedes `last_withdraw_time`
+    /// - E030 (`ERR_STOP_TIME_TOO_FAR`) if a nonzero `new_stop_time` is more than
+    ///   `MAX_STOP_TIME_OFFSET` (10 years) after the current ledger time; exactly
+    ///   at the cap is accepted (SC-111)
     pub fn update_stop_time(env: Env, employer: Address, stream_id: u64, new_stop_time: u64) {
         employer.require_auth();
 
@@ -2049,6 +2063,8 @@ impl StreamContract {
             "{}",
             ERR_INVALID_STOP_TIME
         );
+        // SC-111: cap how far the stop time can be pushed out (10 years from now).
+        validate_stop_time_cap(new_stop_time, env.ledger().timestamp());
 
         let old_stop_time = stream.stop_time;
         stream.stop_time = new_stop_time;
@@ -2071,7 +2087,9 @@ impl StreamContract {
     /// - E015 if any stream does not exist
     /// - E017 if any stream is not Active
     /// - E018 if any stream is not owned by `employer`
-    /// - E030 if a nonzero `new_stop_time` precedes `last_withdraw_time`
+    /// - E039 if a nonzero `new_stop_time` precedes `last_withdraw_time`
+    /// - E030 (`ERR_STOP_TIME_TOO_FAR`) if a nonzero `new_stop_time` is more than
+    ///   `MAX_STOP_TIME_OFFSET` (10 years) after the current ledger time (SC-111)
     pub fn update_stop_time_batch(env: Env, employer: Address, updates: Vec<(u64, u64)>) {
         employer.require_auth();
         assert!(!updates.is_empty(), "{}", ERR_EMPTY_PARAMS);
@@ -2095,6 +2113,8 @@ impl StreamContract {
                 "{}",
                 ERR_INVALID_STOP_TIME
             );
+            // SC-111: same 10-year cap as `update_stop_time`.
+            validate_stop_time_cap(new_stop_time, env.ledger().timestamp());
 
             let old_stop_time = stream.stop_time;
             stream.stop_time = new_stop_time;
@@ -2706,6 +2726,59 @@ impl StreamContract {
         employer.require_auth();
         let stream = load_stream(&env, stream_id).expect(ERR_STREAM_NOT_FOUND);
         assert_eq!(stream.employer, employer, "{}", ERR_NOT_EMPLOYER);
+        validate_metadata(&Some(metadata.clone()));
+        set_stream_metadata(&env, stream_id, &metadata);
+        events::stream_metadata_updated(&env, stream_id, metadata.len());
+    }
+
+    /// Return the tag/category attached to a stream, if any (#607).
+    ///
+    /// Tags are stored in the stream's metadata map under the `tag` key
+    /// (SC-99), so they share the same bounded storage and validation rules.
+    /// Returns `None` when no tag was set.
+    ///
+    /// # Errors
+    /// - E015 if the stream does not exist
+    pub fn get_stream_tag(env: Env, stream_id: u64) -> Option<Symbol> {
+        load_stream(&env, stream_id).expect(ERR_STREAM_NOT_FOUND);
+        get_stream_metadata(&env, stream_id)
+            .and_then(|m| m.get(Symbol::new(&env, "tag")))
+    }
+
+    /// Set or clear the tag/category of a stream (#607).
+    ///
+    /// The tag is persisted in the stream's metadata map under the `tag` key
+    /// (SC-99). Passing `None` removes the tag while preserving any other
+    /// metadata entries. Only the stream's employer may update the tag.
+    ///
+    /// # Parameters
+    /// - `employer` — must match the stream's employer (requires auth)
+    /// - `stream_id` — ID of the stream to update
+    /// - `tag` — new tag symbol, or `None` to clear it
+    ///
+    /// # Errors
+    /// - E015 if the stream does not exist
+    /// - E018 if the caller is not the stream's employer
+    /// - Panics if the resulting metadata map exceeds the size cap
+    pub fn set_stream_tag(
+        env: Env,
+        employer: Address,
+        stream_id: u64,
+        tag: Option<Symbol>,
+    ) {
+        employer.require_auth();
+        let stream = load_stream(&env, stream_id).expect(ERR_STREAM_NOT_FOUND);
+        assert_eq!(stream.employer, employer, "{}", ERR_NOT_EMPLOYER);
+        let key = Symbol::new(&env, "tag");
+        let mut metadata = get_stream_metadata(&env, stream_id).unwrap_or_else(|| Map::new(&env));
+        match tag {
+            Some(value) => {
+                metadata.set(key, value);
+            }
+            None => {
+                metadata.remove(key);
+            }
+        }
         validate_metadata(&Some(metadata.clone()));
         set_stream_metadata(&env, stream_id, &metadata);
         events::stream_metadata_updated(&env, stream_id, metadata.len());
@@ -4031,5 +4104,249 @@ impl StreamContract {
         }
 
         score.min(100)
+    }
+
+    // -----------------------------------------------------------------------
+    // PROD-60 (#620): Read-only cancel preview — refund policy display
+    // -----------------------------------------------------------------------
+
+    /// Return the exact refund and claimable split that would result from
+    /// cancelling a stream right now, without mutating any state (PROD-60).
+    ///
+    /// The employer's UI should call this before presenting the cancel
+    /// confirmation so the user can see the exact amounts involved:
+    ///
+    /// - `claimable_amount` — tokens that would be paid to the employee
+    /// - `refund_amount`    — tokens returned to the employer (unstreamed)
+    /// - `fee_refund`       — protocol-fee share refunded to the employer for
+    ///                        the unstreamed deposit portion (SC-68)
+    /// - `total_deposit`    — net deposit currently held in escrow
+    ///
+    /// This function respects the same protocol-fee refund policy that
+    /// `cancel_stream` enforces so there are no surprises on confirmation.
+    ///
+    /// # Parameters
+    /// - `stream_id` — ID of the stream to preview
+    ///
+    /// # Returns
+    /// A [`CancelPreview`] struct with all four amounts.
+    ///
+    /// # Errors
+    /// - E015 if the stream does not exist
+    /// - E020 if the stream is already Cancelled or Exhausted (nothing to cancel)
+    pub fn preview_cancel(env: Env, stream_id: u64) -> CancelPreview {
+        let stream = load_stream(&env, stream_id).expect(ERR_STREAM_NOT_FOUND);
+        assert!(
+            stream.status == StreamStatus::Active || stream.status == StreamStatus::Paused,
+            "{}",
+            ERR_STREAM_ALREADY_ENDED
+        );
+
+        let now = env.ledger().timestamp();
+        let claimable = stream_claimable_amount(&env, &stream, now);
+
+        // The refund is the net deposit remaining after the employee's share.
+        let refund = stream
+            .deposit
+            .saturating_sub(stream.withdrawn)
+            .saturating_sub(claimable)
+            .max(0);
+
+        // SC-68: compute how much of the upfront protocol fee is refundable for
+        // the unstreamed portion of the deposit.
+        let fee_paid = storage::get_stream_fee_paid(&env, stream_id).unwrap_or(0);
+        let total = stream.deposit;
+        let fee_refund = storage::compute_fee_refund(fee_paid, refund, total);
+
+        CancelPreview {
+            claimable_amount: claimable,
+            refund_amount: refund,
+            fee_refund,
+            total_deposit: stream.deposit,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // PROD-61 (#621): Token-decimal amount formatting
+    // -----------------------------------------------------------------------
+
+    /// Format a raw token amount using the token's registered decimal count
+    /// (PROD-61, depends on TOK-32).
+    ///
+    /// The dashboard previously hardcoded 7 decimal places; this entrypoint
+    /// reads the actual `decimals()` from the token's SEP-41 metadata and
+    /// returns a [`FormattedAmount`] that callers can use consistently across
+    /// all views without duplicating the decimal logic client-side.
+    ///
+    /// A fallback of 7 decimals is used when the token contract does not
+    /// expose a `decimals()` function (pre-TOK-32 tokens or non-PayStream
+    /// tokens deployed without it).
+    ///
+    /// # Parameters
+    /// - `token_address` — SEP-41 token contract address
+    /// - `raw`           — integer amount in the token's smallest unit
+    ///
+    /// # Returns
+    /// A [`FormattedAmount`] containing `raw`, `decimals`, `whole`, and
+    /// `fractional`.
+    pub fn format_token_amount(env: Env, token_address: Address, raw: i128) -> FormattedAmount {
+        // Attempt to read decimals from the token; fall back to 7 if the token
+        // does not implement the SEP-41 metadata extension.
+        let token_client = token::Client::new(&env, &token_address);
+        let decimals: u32 = token_client.try_decimals()
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(7);
+
+        let scale: i128 = 10i128.pow(decimals);
+        let whole = raw / scale;
+        let fractional = raw.abs() % scale;
+
+        FormattedAmount {
+            raw,
+            decimals,
+            whole,
+            fractional,
+        }
+    }
+
+    /// Return the decimal count for a given token (PROD-61, TOK-32).
+    ///
+    /// A convenience wrapper around `format_token_amount` for callers that only
+    /// need the decimal count. Falls back to `7` when the token does not expose
+    /// a `decimals()` function.
+    ///
+    /// # Parameters
+    /// - `token_address` — SEP-41 token contract address
+    ///
+    /// # Returns
+    /// `u32` decimal count; `7` as fallback.
+    pub fn token_decimals(env: Env, token_address: Address) -> u32 {
+        let token_client = token::Client::new(&env, &token_address);
+        token_client.try_decimals()
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(7)
+    }
+
+    // -----------------------------------------------------------------------
+    // PROD-62 (#622): Printable payslip generation
+    // -----------------------------------------------------------------------
+
+    /// Generate a payslip record for a stream over a specified time period
+    /// (PROD-62).
+    ///
+    /// Computes the tokens accrued within `[period_start, period_end]` using
+    /// the same per-second rate logic as `claimable_amount`. The result is
+    /// intended to be exported as a printable/PDF payslip for the employee.
+    ///
+    /// **Access control:** only the stream's employer or the current receipt
+    /// holder may generate a payslip, since payslips expose earnings data.
+    ///
+    /// # Parameters
+    /// - `caller`        — address requesting the payslip (requires auth)
+    /// - `stream_id`     — ID of the stream
+    /// - `period_start`  — start of the period in Unix seconds (inclusive)
+    /// - `period_end`    — end of the period in Unix seconds (inclusive, ≥ period_start)
+    ///
+    /// # Returns
+    /// A [`Payslip`] struct with the computed accrual and stream metadata.
+    ///
+    /// # Errors
+    /// - E015 if the stream does not exist
+    /// - E016 / E018 if `caller` is neither the employer nor the receipt holder
+    /// - Panics if `period_end < period_start`
+    pub fn generate_payslip(
+        env: Env,
+        caller: Address,
+        stream_id: u64,
+        period_start: u64,
+        period_end: u64,
+    ) -> Payslip {
+        caller.require_auth();
+        assert!(
+            period_end >= period_start,
+            "period_end must be >= period_start"
+        );
+
+        let stream = load_stream(&env, stream_id).expect(ERR_STREAM_NOT_FOUND);
+        let owner = receipt_owner(&env, &stream);
+
+        // Access control: only the employer or the receipt holder may request.
+        assert!(
+            caller == stream.employer || caller == owner,
+            "{}",
+            ERR_NOT_EMPLOYER
+        );
+
+        // Compute accrued tokens over the period using per-second rate logic.
+        // We simulate claimable at period_end minus claimable at period_start to
+        // isolate the period's earnings from previous history.
+        let accrued_at_end = stream_claimable_amount(&env, &stream, period_end);
+        let accrued_at_start = stream_claimable_amount(&env, &stream, period_start);
+        let accrued = accrued_at_end.saturating_sub(accrued_at_start).max(0);
+
+        let rate = active_rate_at(&env, stream_id, &stream, period_start);
+
+        Payslip {
+            stream_id,
+            employer: stream.employer,
+            employee: owner,
+            token: stream.token,
+            period_start,
+            period_end,
+            accrued,
+            total_withdrawn: stream.withdrawn,
+            rate_per_second: rate,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // PROD-63 (#623): One-time bonus alongside a stream
+    // -----------------------------------------------------------------------
+
+    /// Pay a one-time bonus to the stream's current receipt holder (PROD-63).
+    ///
+    /// Transfers `amount` tokens from the employer directly to the receipt
+    /// holder in an immediate, non-streaming transfer. This is separate from
+    /// the stream's rate-based accrual and does not affect the stream's
+    /// deposit or accounting in any way.
+    ///
+    /// The token used for the bonus must match the stream's configured token so
+    /// bonuses and payroll are denominated in the same asset.
+    ///
+    /// # Parameters
+    /// - `employer`  — must match the stream's employer (requires auth)
+    /// - `stream_id` — ID of the stream whose receipt holder receives the bonus
+    /// - `amount`    — bonus amount in the stream's token (must be > 0)
+    ///
+    /// # Events
+    /// Emits a `bonus_paid` event: topics `("v1", "bonus", stream_id)`,
+    /// data `(employer, recipient, amount)`.
+    ///
+    /// # Errors
+    /// - E015 if the stream does not exist
+    /// - E018 if `employer` does not match the stream's employer
+    /// - E020 if the stream is already Cancelled or Exhausted
+    /// - E045 if `amount` is not positive
+    pub fn pay_bonus(env: Env, employer: Address, stream_id: u64, amount: i128) {
+        employer.require_auth();
+        assert!(amount > 0, "{}", ERR_BONUS_AMOUNT_ZERO);
+
+        let stream = load_stream(&env, stream_id).expect(ERR_STREAM_NOT_FOUND);
+        assert_eq!(stream.employer, employer, "{}", ERR_NOT_EMPLOYER);
+        assert!(
+            stream.status == StreamStatus::Active || stream.status == StreamStatus::Paused,
+            "{}",
+            ERR_STREAM_ALREADY_ENDED
+        );
+
+        let recipient = receipt_owner(&env, &stream);
+        let token_client = token::Client::new(&env, &stream.token);
+
+        // Transfer bonus directly from employer to the receipt holder.
+        token_client.transfer(&employer, &recipient, &amount);
+
+        events::bonus_paid(&env, stream_id, &employer, &recipient, amount);
     }
 }
