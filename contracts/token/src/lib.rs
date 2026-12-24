@@ -33,6 +33,16 @@ const ERR_NO_PENDING_UPGRADE: &str = "T003: no pending upgrade";
 const ERR_UPGRADE_TIMELOCK_ACTIVE: &str = "T004: upgrade timelock active";
 /// T006: mint_to_batch amount exceeds the configured per-recipient cap.
 const ERR_RECIPIENT_CAP_EXCEEDED: &str = "T006: amount exceeds per-recipient cap";
+/// TOK-24: spender allowance has expired.
+const ERR_ALLOWANCE_EXPIRED: &str = "allowance expired";
+/// TOK-24: spender allowance is insufficient.
+const ERR_ALLOWANCE_EXCEEDED: &str = "allowance exceeded";
+/// TOK-24: owner balance is insufficient.
+const ERR_INSUFFICIENT_BALANCE: &str = "insufficient balance";
+/// TOK-14/TOK-24: batch exceeds the maximum number of entries.
+const ERR_BATCH_TOO_LARGE: &str = "T003: batch too large";
+/// TOK-14: arithmetic overflow while applying a batch.
+const ERR_OVERFLOW: &str = "T001: overflow";
 
 /// TOK-18: current token contract version, stamped on `initialize` and `migrate`.
 pub const TOKEN_CONTRACT_VERSION: u32 = 1;
@@ -120,6 +130,7 @@ impl TokenContract {
         set_balance(&env, &admin, initial_supply);
         set_total_supply(&env, initial_supply);
         store_version(&env, TOKEN_CONTRACT_VERSION);
+        events::contract_version(&env, TOKEN_CONTRACT_VERSION);
         extend_instance_ttl(&env);
         Ok(())
     }
@@ -302,7 +313,13 @@ impl TokenContract {
         admin.require_auth();
         assert_eq!(get_admin(&env), admin, "not admin");
         assert!(!has_metadata(&env), "metadata already set");
-        store_metadata(&env, &TokenMetadata { decimal, name, symbol });
+        let meta = TokenMetadata {
+            decimal,
+            name,
+            symbol,
+        };
+        store_metadata(&env, &meta);
+        events::metadata_set(&env, &meta);
     }
 
     /// Transfer `amount` tokens from `from` to `to` using `spender`'s allowance.
@@ -345,22 +362,37 @@ impl TokenContract {
         Ok(())
     }
 
-    /// Return the max supply cap (TOK-15); 0 means uncapped.
+    /// Return the max supply cap (TOK-21); 0 means uncapped.
+    ///
+    /// Read-only query so clients can display the configured cap.
+    pub fn max_supply(env: Env) -> i128 {
+        max_supply(&env)
+    }
+
+    /// Alias of [`max_supply`] (TOK-15).
     pub fn get_max_supply(env: Env) -> i128 {
         max_supply(&env)
     }
 
-    /// Admin sets (or clears, with `0`) the max supply cap (TOK-15).
+    /// Admin sets (or clears, with `0`) the max supply cap (TOK-15, TOK-22).
+    ///
+    /// The cap may not be lowered below the current total supply. Passing `0`
+    /// clears the cap (uncapped).
     ///
     /// # Errors
     /// - Panics if `admin` auth fails or does not match stored admin
     /// - Panics if `nonce` does not match the stored admin nonce
     /// - Panics if `cap` is negative
+    /// - Panics if `cap` is non-zero and below the current `total_supply`
     pub fn set_max_supply(env: Env, admin: Address, nonce: u64, cap: i128) {
         admin.require_auth();
         assert_eq!(get_admin(&env), admin, "not admin");
         consume_admin_nonce(&env, nonce);
         assert!(cap >= 0, "cap must be non-negative");
+        assert!(
+            cap == 0 || cap >= total_supply(&env),
+            "cap below current total supply"
+        );
         store_max_supply(&env, cap);
     }
 
@@ -633,6 +665,7 @@ impl TokenContract {
         assert_admin_multisig(&env, &Vec::new(&env));
         consume_admin_nonce(&env, nonce);
         store_version(&env, TOKEN_CONTRACT_VERSION);
+        events::contract_version(&env, TOKEN_CONTRACT_VERSION);
         extend_instance_ttl(&env);
         Ok(())
     }
@@ -827,6 +860,50 @@ impl TokenContract {
         set_total_supply(&env, total_supply(&env) - amount);
         emit_burn(&env, &from, amount);
         Ok(())
+    }
+
+    /// Burn tokens from multiple owners using `spender`'s allowances (TOK-24).
+    ///
+    /// A single admin nonce is consumed for the whole batch. The batch is
+    /// all-or-nothing: if any entry has an expired or insufficient allowance,
+    /// an insufficient balance, or a non-positive amount, the whole call
+    /// reverts.
+    ///
+    /// # Parameters
+    /// - `spender` — address with allowances for each `from` (requires auth)
+    /// - `nonce` — current admin nonce; consumed once for the batch
+    /// - `entries` — `(from, amount)` pairs; each amount must be > 0
+    ///
+    /// # Errors
+    /// - Panics if `spender` auth fails (see the panic policy above)
+    /// - Panics if `nonce` does not match the stored admin nonce
+    /// - T003 if `entries` has more than [`MAX_MINT_BATCH`] entries
+    /// - Panics if any amount ≤ 0
+    /// - Panics if any allowance is expired or insufficient
+    /// - Panics if any `from` has insufficient balance
+    pub fn burn_from_batch(env: Env, spender: Address, nonce: u64, entries: Vec<(Address, i128)>) {
+        spender.require_auth();
+        ensure_not_paused(&env).expect("token is paused");
+        assert!(entries.len() <= MAX_MINT_BATCH, "{}", ERR_BATCH_TOO_LARGE);
+        consume_admin_nonce(&env, nonce);
+        let mut supply = total_supply(&env);
+        for (from, amount) in entries.iter() {
+            assert!(amount > 0, "amount must be positive");
+            let (allowed, expiration_ledger) = allowance(&env, &from, &spender);
+            assert!(
+                env.ledger().sequence() <= expiration_ledger,
+                "{}",
+                ERR_ALLOWANCE_EXPIRED
+            );
+            assert!(allowed >= amount, "{}", ERR_ALLOWANCE_EXCEEDED);
+            let bal = balance_of(&env, &from);
+            assert!(bal >= amount, "{}", ERR_INSUFFICIENT_BALANCE);
+            set_allowance(&env, &from, &spender, allowed - amount, expiration_ledger);
+            set_balance(&env, &from, bal - amount);
+            supply -= amount;
+            emit_burn(&env, &from, amount);
+        }
+        set_total_supply(&env, supply);
     }
 }
 

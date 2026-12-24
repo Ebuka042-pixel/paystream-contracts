@@ -172,11 +172,79 @@ function normalizeType(raw: unknown): StreamType {
   return (match as StreamType) || "Payroll";
 }
 
+/** Base fee (stroops) used when a simulation yields no resource fee. */
+const BASE_FEE = "100";
+
+/** Default multiplier applied to the simulated resource fee for congestion headroom. */
+export const DEFAULT_FEE_BUMP_MULTIPLIER = 1;
+
+/** Result of estimating the fee for a contract invocation. */
+export interface FeeEstimate {
+  /** Total fee in stroops (base fee + simulated resource fee, scaled by the bump). */
+  fee: string;
+  /** Base fee in stroops. */
+  baseFee: string;
+  /** Simulated resource fee in stroops (0 when unavailable). */
+  resourceFee: string;
+  /** Multiplier applied to the resource fee for congestion headroom. */
+  bumpMultiplier: number;
+}
+
+/** Thrown when the connected wallet's network does not match the configured one. */
+export class NetworkMismatchError extends Error {
+  constructor(
+    public readonly walletPassphrase: string | null,
+    public readonly expectedPassphrase: string = NETWORK_PASSPHRASE,
+  ) {
+    super(
+      `Wallet network mismatch: Freighter is on "${walletPassphrase ?? "unknown"}" but this app is configured for "${expectedPassphrase}". Switch networks in Freighter to continue.`,
+    );
+    this.name = "NetworkMismatchError";
+  }
+}
+
+/**
+ * Compare a wallet network passphrase against the configured network.
+ * Returns true only when both are non-empty and identical.
+ */
+export function isNetworkPassphraseMatch(
+  walletPassphrase: string | null | undefined,
+  expectedPassphrase: string = NETWORK_PASSPHRASE,
+): boolean {
+  if (!walletPassphrase || !expectedPassphrase) return false;
+  return walletPassphrase === expectedPassphrase;
+}
+
+/**
+ * Read the wallet's active network passphrase without prompting.
+ * Returns null when unavailable.
+ */
+export async function getWalletNetworkPassphrase(): Promise<string | null> {
+  try {
+    const { networkPassphrase, error } = await getNetwork();
+    if (error || !networkPassphrase) return null;
+    return networkPassphrase;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Assert the wallet is on the configured network, throwing a
+ * NetworkMismatchError with a clear message when it is not.
+ */
+export async function assertWalletNetwork(): Promise<void> {
+  const passphrase = await getWalletNetworkPassphrase();
+  if (!isNetworkPassphraseMatch(passphrase, NETWORK_PASSPHRASE)) {
+    throw new NetworkMismatchError(passphrase, NETWORK_PASSPHRASE);
+  }
+}
+
 /** Read-only contract call, simulated with the connected account as source. */
 async function read(publicKey: string, method: string, ...args: xdr.ScVal[]) {
   const account = await server.getAccount(publicKey);
   const tx = new TransactionBuilder(account, {
-    fee: "100",
+    fee: BASE_FEE,
     networkPassphrase: NETWORK_PASSPHRASE,
   })
     .addOperation(stream().call(method, ...args))
@@ -188,22 +256,77 @@ async function read(publicKey: string, method: string, ...args: xdr.ScVal[]) {
 }
 
 /**
- * Sign and submit a state-changing call through Freighter. Builds the
- * transaction, simulates it to attach the Soroban auth footprint, asks
- * Freighter to sign, then submits the signed envelope and waits for success.
+ * Build an unsigned transaction for a contract call, simulate it, and derive
+ * an estimated fee from the simulation's resource metrics. Throws a clear
+ * error when simulation fails so the UI can surface the reason.
  */
-async function invoke(method: string, ...args: xdr.ScVal[]) {
-  const { address } = await getAddress();
-  const account = await server.getAccount(address);
+async function buildAndEstimate(
+  publicKey: string,
+  method: string,
+  args: xdr.ScVal[],
+  bumpMultiplier = DEFAULT_FEE_BUMP_MULTIPLIER,
+): Promise<{ tx: ReturnType<TransactionBuilder["build"]>; estimate: FeeEstimate }> {
+  const account = await server.getAccount(publicKey);
   const tx = new TransactionBuilder(account, {
-    fee: "100",
+    fee: BASE_FEE,
     networkPassphrase: NETWORK_PASSPHRASE,
   })
     .addOperation(stream().call(method, ...args))
     .setTimeout(30)
     .build();
 
+  const sim = await server.simulateTransaction(tx);
+  if (rpc.Api.isSimulationError(sim)) {
+    throw new Error(`Fee simulation failed: ${sim.error}`);
+  }
+
+  const resourceFee = BigInt(sim.minResourceFee ?? "0");
+  const multiplier = Math.max(1, bumpMultiplier);
+  const scaledResourceFee = resourceFee * BigInt(Math.ceil(multiplier * 100)) / 100n;
+  const totalFee = BigInt(BASE_FEE) + scaledResourceFee;
+
+  return {
+    tx,
+    estimate: {
+      fee: totalFee.toString(),
+      baseFee: BASE_FEE,
+      resourceFee: resourceFee.toString(),
+      bumpMultiplier: multiplier,
+    },
+  };
+}
+
+/**
+ * Estimate the fee (in stroops) for a contract invocation without signing.
+ * Useful for showing the user an estimated cost before they sign.
+ */
+export async function estimateInvokeFee(
+  method: string,
+  args: xdr.ScVal[] = [],
+  bumpMultiplier = DEFAULT_FEE_BUMP_MULTIPLIER,
+): Promise<FeeEstimate> {
+  const { address } = await getAddress();
+  const { estimate } = await buildAndEstimate(address, method, args, bumpMultiplier);
+  return estimate;
+}
+
+/**
+ * Sign and submit a state-changing call through Freighter. Verifies the wallet
+ * network, builds the transaction, simulates it to attach the Soroban auth
+ * footprint and estimate the fee, asks Freighter to sign, then submits the
+ * signed envelope and waits for success.
+ */
+async function invoke(
+  method: string,
+  ...args: xdr.ScVal[]
+): Promise<unknown> {
+  await assertWalletNetwork();
+  const { address } = await getAddress();
+  const { tx, estimate } = await buildAndEstimate(address, method, args);
+
   const prepared = await server.prepareTransaction(tx);
+  // Apply the estimated fee (with congestion headroom) to the prepared tx.
+  prepared.setFee(estimate.fee);
   const { signedTxXdr } = await signTransaction(prepared.toXDR(), {
     networkPassphrase: NETWORK_PASSPHRASE,
   });
@@ -436,6 +559,7 @@ export async function ensureConnected(): Promise<string> {
     if (!res.address) throw new Error("No account selected in Freighter");
   }
   const { address } = await getAddress();
+  await assertWalletNetwork();
   return address;
 }
 
@@ -461,13 +585,26 @@ export async function checkWalletConnection(): Promise<string | null> {
  * passphrase against the one this app is configured for.
  */
 export async function checkWalletNetwork(): Promise<boolean> {
-  try {
-    const { networkPassphrase, error } = await getNetwork();
-    if (error || !networkPassphrase) return false;
-    return networkPassphrase === NETWORK_PASSPHRASE;
-  } catch {
-    return false;
-  }
+  const passphrase = await getWalletNetworkPassphrase();
+  return isNetworkPassphraseMatch(passphrase, NETWORK_PASSPHRASE);
+}
+
+/**
+ * Non-prompting network status for UI banners: reports whether the wallet
+ * matches the configured network and, when it does not, the wallet's
+ * passphrase so the banner can explain the mismatch.
+ */
+export async function getWalletNetworkStatus(): Promise<{
+  matches: boolean;
+  walletPassphrase: string | null;
+  expectedPassphrase: string;
+}> {
+  const walletPassphrase = await getWalletNetworkPassphrase();
+  return {
+    matches: isNetworkPassphraseMatch(walletPassphrase, NETWORK_PASSPHRASE),
+    walletPassphrase,
+    expectedPassphrase: NETWORK_PASSPHRASE,
+  };
 }
 
 /** Format a base-unit amount for a 7-decimal Stellar asset. */

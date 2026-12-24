@@ -35,6 +35,15 @@ pub const MAX_MAX_BATCH_SIZE: u32 = 200;
 /// Maximum number of entries allowed in a stream's metadata map.
 pub const MAX_METADATA_ENTRIES: u32 = 8;
 
+/// Maximum number of streams a single employee address may be indexed in
+/// (`DataKey::EmployeeStreams`). Bounds the per-employee index size so a
+/// malicious employer cannot grow an employee's index without limit.
+pub const MAX_STREAMS_PER_EMPLOYEE: u32 = 1_000;
+
+/// Error returned when an employee's stream index would exceed
+/// `MAX_STREAMS_PER_EMPLOYEE`.
+pub const ERR_EMPLOYEE_INDEX_FULL: u32 = 0x1005;
+
 /// Maximum number of stream IDs accepted by `withdraw_batch`.
 pub const MAX_WITHDRAW_BATCH_SIZE: u32 = 50;
 
@@ -52,6 +61,15 @@ pub const ERR_VERSION_DOWNGRADE: u32 = 0x1002;
 
 /// Error returned when `withdraw_batch` is called with an empty or oversized ID list.
 pub const ERR_WITHDRAW_BATCH_SIZE: u32 = 0x1005;
+
+/// Error returned when the `withdrawn <= deposit` accounting invariant is violated.
+pub const ERR_WITHDRAWN_EXCEEDS_DEPOSIT: u32 = 0x1006;
+
+/// Error returned when the `withdrawn <= total_amount` accounting invariant is violated.
+pub const ERR_WITHDRAWN_EXCEEDS_TOTAL: u32 = 0x1007;
+
+/// Error returned when a stream's accounting fields are negative.
+pub const ERR_NEGATIVE_ACCOUNTING: u32 = 0x1008;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -560,6 +578,97 @@ pub fn assert_withdraw_batch_size(len: u32) {
     }
 }
 
+/// Asserts the core accounting invariants for a stream's amounts.
+///
+/// Checks that `deposit_amount`, `total_amount` and `withdrawn_amount` are
+/// non-negative and that `withdrawn_amount` never exceeds either
+/// `deposit_amount` or `total_amount`. This is a pure, side-effect free
+/// comparison over already-loaded values so it can be called from every
+/// mutating entrypoint (withdraw, cancel, settle, top-up) without any storage
+/// reads or writes and without a release performance regression.
+///
+/// Panics with:
+/// - `ERR_NEGATIVE_ACCOUNTING` when any amount is negative,
+/// - `ERR_WITHDRAWN_EXCEEDS_DEPOSIT` when `withdrawn_amount > deposit_amount`,
+/// - `ERR_WITHDRAWN_EXCEEDS_TOTAL` when `withdrawn_amount > total_amount`.
+pub fn assert_accounting_invariants(
+    deposit_amount: i128,
+    total_amount: i128,
+    withdrawn_amount: i128,
+) {
+    if deposit_amount < 0 || total_amount < 0 || withdrawn_amount < 0 {
+        panic!("{}", ERR_NEGATIVE_ACCOUNTING);
+    }
+    if withdrawn_amount > deposit_amount {
+        panic!("{}", ERR_WITHDRAWN_EXCEEDS_DEPOSIT);
+    }
+    if withdrawn_amount > total_amount {
+        panic!("{}", ERR_WITHDRAWN_EXCEEDS_TOTAL);
+    }
+}
+
+/// Loads `stream_id` and asserts its accounting invariants.
+///
+/// Convenience wrapper around [`assert_accounting_invariants`] for callers
+/// that only hold a stream ID. Performs a single persistent read and no
+/// writes, so it is cheap enough for release builds.
+pub fn assert_stream_accounting_invariants(env: &Env, stream_id: u64) {
+    let stream = crate::get_stream(env, stream_id);
+    assert_accounting_invariants(
+        stream.deposit_amount,
+        stream.total_amount,
+        stream.withdrawn_amount,
+    );
+}
+
+/// Result of comparing the employer/employee index lengths against the stored
+/// `stream_count`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IndexConsistencyReport {
+    /// Stored `stream_count` value.
+    pub stream_count: u32,
+    /// Number of entries in the employer index.
+    pub employer_index_len: u32,
+    /// Number of entries in the employee index.
+    pub employee_index_len: u32,
+    /// True when both index lengths equal `stream_count`.
+    pub consistent: bool,
+}
+
+/// Reads the employer/employee index lengths and compares them with the stored
+/// `stream_count`, returning a drift report.
+///
+/// This is a read-only self-check intended to be runnable by keepers on a
+/// periodic basis. It performs no writes and does not refresh TTLs, so it is
+/// safe to call from a query entrypoint.
+pub fn check_index_consistency(env: &Env) -> IndexConsistencyReport {
+    let stream_count: u32 = env
+        .storage()
+        .instance()
+        .get(&crate::DataKey::StreamCount)
+        .unwrap_or(0);
+    let employer_index_len: u32 = env
+        .storage()
+        .persistent()
+        .get::<_, soroban_sdk::Vec<u64>>(&crate::DataKey::EmployerStreams)
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let employee_index_len: u32 = env
+        .storage()
+        .persistent()
+        .get::<_, soroban_sdk::Vec<u64>>(&crate::DataKey::EmployeeStreams)
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let consistent = employer_index_len == stream_count && employee_index_len == stream_count;
+    IndexConsistencyReport {
+        stream_count,
+        employer_index_len,
+        employee_index_len,
+        consistent,
+    }
+}
+
 #[cfg(test)]
 mod version_tests {
     use super::*;
@@ -648,5 +757,75 @@ mod fee_refund_tests {
         assert_eq!(get_stream_fee_paid(&env, 7), Some(42));
         clear_stream_fee_paid(&env, 7);
         assert_eq!(get_stream_fee_paid(&env, 7), None);
+    }
+}
+
+#[cfg(test)]
+mod accounting_invariant_tests {
+    use super::*;
+
+    #[test]
+    fn valid_accounting_passes() {
+        assert_accounting_invariants(1_000, 1_000, 0);
+        assert_accounting_invariants(1_000, 1_000, 1_000);
+    }
+
+    #[test]
+    #[should_panic]
+    fn withdrawn_exceeding_deposit_panics() {
+        assert_accounting_invariants(1_000, 1_000, 1_001);
+    }
+
+    #[test]
+    #[should_panic]
+    fn withdrawn_exceeding_total_panics() {
+        assert_accounting_invariants(1_000, 900, 950);
+    }
+
+    #[test]
+    #[should_panic]
+    fn negative_amounts_panic() {
+        assert_accounting_invariants(1_000, 1_000, -1);
+    }
+
+    #[test]
+    fn index_consistency_reports_matching_lengths() {
+        let env = Env::default();
+        env.storage().instance().set(&crate::DataKey::StreamCount, &2u32);
+        let mut employers: soroban_sdk::Vec<u64> = soroban_sdk::Vec::new(&env);
+        employers.push_back(1);
+        employers.push_back(2);
+        env.storage()
+            .persistent()
+            .set(&crate::DataKey::EmployerStreams, &employers);
+        let mut employees: soroban_sdk::Vec<u64> = soroban_sdk::Vec::new(&env);
+        employees.push_back(1);
+        employees.push_back(2);
+        env.storage()
+            .persistent()
+            .set(&crate::DataKey::EmployeeStreams, &employees);
+
+        let report = check_index_consistency(&env);
+        assert!(report.consistent);
+        assert_eq!(report.stream_count, 2);
+        assert_eq!(report.employer_index_len, 2);
+        assert_eq!(report.employee_index_len, 2);
+    }
+
+    #[test]
+    fn index_consistency_reports_drift() {
+        let env = Env::default();
+        env.storage().instance().set(&crate::DataKey::StreamCount, &3u32);
+        let mut employers: soroban_sdk::Vec<u64> = soroban_sdk::Vec::new(&env);
+        employers.push_back(1);
+        env.storage()
+            .persistent()
+            .set(&crate::DataKey::EmployerStreams, &employers);
+
+        let report = check_index_consistency(&env);
+        assert!(!report.consistent);
+        assert_eq!(report.stream_count, 3);
+        assert_eq!(report.employer_index_len, 1);
+        assert_eq!(report.employee_index_len, 0);
     }
 }

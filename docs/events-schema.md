@@ -8,12 +8,17 @@ Indexer-facing record of event schema changes. **Process:** any PR that adds, re
 
 Each entry lists the event, the change (added field / renamed topic / removed field) and migration steps for indexers.
 
-### v1.3 (2026-10-18) — auto-topup handling on stream transfer (SC-75)
+### v1.3 (2026-10-18) — token contract version event
 
 | Event | Change | Migration |
 |-------|--------|-----------|
-| `at_xfr` | Added event `["v1", "at_xfr", <stream_id>]` with data `[old_employer, new_employer]` | Emitted by `transfer_stream` when the stream had an auto-topup config: the config is **re-keyed** to `new_employer` (same amount/threshold/total), so the old employer is never pulled from again. Indexers tracking auto-topup ownership should move the config to `new_employer` on this event |
-| `at_clr` | Added event `["v1", "at_clr", <stream_id>]` with data `[old_employer]` | Emitted by `transfer_stream` when the auto-topup config could not be re-keyed (e.g. the new employer is not eligible) and was **cleared** instead. Indexers should drop the auto-topup config for the stream on this event |
+| `contract_version` | Added token-contract event `["contract_version"]` with data `[version]` (`u32`), emitted on `initialize` and `migrate` (#501) | Additive: no existing event, topic or data field changed. Indexers should record the latest `version` per token contract as the running contract version; contracts deployed before v1.3 emit no such event, so assume the version stamped in contract state (or `1` if absent) until the first `contract_version` event is observed |
+
+### v1.3 (2026-10-12) — token metadata event
+
+| Event | Change | Migration |
+|-------|--------|-----------|
+| `metadata_set` | Added token-contract event `["metadata_set"]` (unversioned) with data `[name, symbol, decimals]` | Additive: no existing event, topic or data field changed. Indexers and wallets may handle `metadata_set` to refresh cached token metadata; indexers that do not need it can ignore it |
 
 ### v1.2 (2026-10-11) — delegate withdrawals, schedules and immutable streams
 =======
@@ -40,6 +45,7 @@ Each entry lists the event, the change (added field / renamed topic / removed fi
 | `init`, `created`, `withdraw`, `status`, `cancelled`, `topup`, `paused`, `rate_upd`, `stop_upd`, `near_exp`, `exp_unres`, `upg_prop`, `upg_exec`, `upg_cncl`, `at_set`, `at_up`, `thresh_up`, `split`, `p_stats`, `cliff` | Baseline: topic prefixed with `"v1"` | None. Match on `topic[0] == "v1"`, then `topic[1]` |
 | `receipt`, `archived`, `expired`, `xfr_strm`, `low_bal` | Baseline: emitted **without** a version prefix | Match on `topic[0]` directly. A future version will add the `"v1"` prefix and list it here |
 | `transfer`, `approve`, `burn`, `mint` (token) | Baseline: token contract events, emitted **without** a version prefix | Match on `topic[0]` directly |
+| `metadata_set` (token) | Added in v1.3: token contract event, emitted **without** a version prefix | Match on `topic[0] == "metadata_set"`; data is `[name, symbol, decimals]` |
 
 ### v1.1 (2026-10-04) — batch threshold setter & cliff parity
 
@@ -656,6 +662,27 @@ Emitted when the contract event version is stamped on `initialize` or re-stamped
 
 ---
 
+### contract_version
+
+Emitted by the **token contract** on `initialize` and re-emitted on `migrate`
+(#501). It carries the contract version stamped into contract state, so
+indexers can detect upgrades from events alone without reading contract state.
+
+**Topic**: `["contract_version"]` (unversioned, like all token-contract events)
+
+**Data**:
+- `version` (u32): The token contract version now stamped in contract state
+
+**Example**:
+```json
+{
+  "topic": ["contract_version"],
+  "data": [1]
+}
+```
+
+---
+
 ### migrate_progress
 
 Emitted by `migrate` while backfilling indexes for legacy streams. Bounded per call; emitted once per invocation with the progress after that call.
@@ -674,18 +701,29 @@ Emitted by `migrate` while backfilling indexes for legacy streams. Bounded per c
 }
 ```
 
-## Auto-Topup on Stream Transfer (SC-75)
+### metadata_set
 
-`transfer_stream` moves stream ownership from the current employer to a new
-employer. Auto-topup configuration is **not** left attached to the previous
-employer:
+Emitted by the token contract's `set_metadata` when the token's identity
+(name, symbol, decimals) is set or updated (#489). Token events are emitted
+**without** a version prefix. Emitting the event does not change any
+contract behaviour.
 
-- If the stream has an auto-topup config and the new employer is eligible, the
-  config is **re-keyed** to the new employer and `at_xfr` is emitted. The old
-  employer is never pulled from again.
-- If the config cannot be re-keyed, it is **cleared** and `at_clr` is emitted.
-  No dangling `transfer_from` against the old employer remains.
-- Streams without an auto-topup config emit neither event.
+**Topic**: `["metadata_set"]`
+
+**Data**:
+- `name` (String): The token name
+- `symbol` (String): The token symbol
+- `decimals` (u32): The number of decimal places
+
+**Example**:
+```json
+{
+  "topic": ["metadata_set"],
+  "data": ["PayStream Token", "PAY", 7]
+}
+```
+
+---
 
 ## Type Reference
 =======
@@ -713,6 +751,19 @@ To detect the schema version from an event topic:
 3. If it's an unknown version, either:
    - Fail gracefully and log a warning
    - Implement a migration path if you have the schema documentation for that version
+
+### Recording the Running Contract Version
+
+Token contracts emit `contract_version` (topic `["contract_version"]`, data
+`[version]`) on `initialize` and again on every `migrate`. Indexers should:
+
+1. Match on `topic[0] == "contract_version"` (token events are unversioned).
+2. Store `data[0]` as the latest known version for the emitting token contract,
+   keyed by contract id, and overwrite it on each subsequent event.
+3. Treat the highest observed version as the running version; a `migrate`
+   re-emission with a higher value signals an upgrade.
+4. For contracts that have never emitted the event (deployed before v1.3),
+   fall back to the version stamped in contract state, or `1` if absent.
 
 ### Handling Schema Changes
 
@@ -809,6 +860,8 @@ on `topic[0] == "v1"` then `topic[1]`; unversioned events are matched on
 | `expired` | `expired` | unversioned |
 | `xfr_strm` | `xfr_strm` | unversioned |
 | `low_bal` | `low_bal` | unversioned |
+| `contract_version` | `contract_version` | unversioned (token contract, v1.3); record the latest `version` per token contract as the running version |
+| `metadata_set` | `metadata_set` | unversioned (token contract, v1.3) |
 
 Unknown topics (including unknown schema versions) are logged and skipped
 without failing ingestion.
@@ -819,8 +872,7 @@ without failing ingestion.
 |---------|------|---------|
 | v1.1 | 2026-10-04 | Added `metadata_updated`, `split_vest_created` |
 | v1.2 | 2026-10-11 | Added `withdraw_to`, `rate_schedule_set`, `milestone_schedule_set`, `stream_immutable` |
-| v1.3 | 2026-10-18 | Added `at_xfr`, `at_clr` (auto-topup re-keyed or cleared on `transfer_stream`) |
-=======
+| v1.3 | 2026-10-18 | Added token-contract `contract_version` event (emitted on `initialize`/`migrate`) and token `metadata_set` event (additive). No change to existing event topics or data |
 | v1 | 2026-09-27 | Initial schema version |
 | v1.1 | 2026-10-01 | Added `contract_event_version` instance value (stamped on `initialize`/`migrate`), `evt_ver` and `mig_prog` events. No change to existing event topics or data |
 
