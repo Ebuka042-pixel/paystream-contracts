@@ -16,11 +16,8 @@ env:
   CARGO_TERM_COLOR: always
   STELLAR_CLI_VERSION: 27.0.0
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-
-jobs:test:
+jobs:
+  test:
     name: Build & Test (${{ matrix.toolchain }})
     runs-on: ubuntu-latest
     # Nightly failures are reported but do not block the workflow.
@@ -128,6 +125,113 @@ jobs:test:
             echo "| $name | $size | $((size / 1024)) | $state |" >> "$GITHUB_STEP_SUMMARY"
           done
           exit $status
+
+      - name: Check contract interface diff
+        run: |
+          WASM=target/wasm32-unknown-unknown/release/paystream_stream.wasm
+          BASELINE=contracts/stream/interface.json
+          GENERATED=$(mktemp)
+
+          if [ ! -f "$WASM" ]; then
+            echo "::error::Compiled WASM not found at $WASM"
+            exit 1
+          fi
+          if [ ! -f "$BASELINE" ]; then
+            echo "::error::Committed interface spec not found at $BASELINE"
+            exit 1
+          fi
+
+          stellar contract bindings json --wasm "$WASM" --output "$GENERATED"
+
+          if ! diff -u "$BASELINE" "$GENERATED"; then
+            {
+              echo "### ❌ Contract interface changed"
+              echo ""
+              echo "The public interface of the stream contract differs from the committed"
+              echo "baseline at \`$BASELINE\`. This is a breaking change for clients."
+              echo ""
+              echo "If the change is intentional, regenerate the baseline and commit it:"
+              echo ""
+              echo '```'
+              echo "stellar contract bindings json --wasm $WASM --output $BASELINE"
+              echo '```'
+              echo ""
+              echo "See CONTRIBUTING.md for details."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error file=$BASELINE::Contract interface changed; see diff above and CONTRIBUTING.md"
+            exit 1
+          fi
+
+          echo "Contract interface matches committed baseline."
+
+      - name: Check token contract interface diff
+        run: |
+          WASM=target/wasm32-unknown-unknown/release/paystream_token.wasm
+          BASELINE=contracts/token/interface.json
+          GENERATED=$(mktemp)
+
+          if [ ! -f "$WASM" ]; then
+            echo "::error::Compiled WASM not found at $WASM"
+            exit 1
+          fi
+          if [ ! -f "$BASELINE" ]; then
+            echo "::error::Committed interface spec not found at $BASELINE"
+            exit 1
+          fi
+
+          stellar contract bindings json --wasm "$WASM" --output "$GENERATED"
+
+          if ! diff -u "$BASELINE" "$GENERATED"; then
+            {
+              echo "### ❌ Token contract interface changed"
+              echo ""
+              echo "The public interface of the token contract differs from the committed"
+              echo "baseline at \`$BASELINE\`. This is a breaking change for clients."
+              echo ""
+              echo "If the change is intentional, regenerate the baseline and commit it:"
+              echo ""
+              echo '```'
+              echo "stellar contract bindings json --wasm $WASM --output $BASELINE"
+              echo '```'
+              echo ""
+              echo "See CONTRIBUTING.md for details."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error file=$BASELINE::Token contract interface changed; see diff above and CONTRIBUTING.md"
+            exit 1
+          fi
+
+          echo "Token contract interface matches committed baseline."
+
+      - name: Check SDK bindings drift
+        run: |
+          WASM=target/wasm32-unknown-unknown/release/paystream_stream.wasm
+          if [ ! -f "$WASM" ]; then
+            echo "::error::Compiled WASM not found at $WASM"
+            exit 1
+          fi
+          if [ ! -x scripts/check-interface.sh ]; then
+            echo "::error::scripts/check-interface.sh is missing or not executable"
+            exit 1
+          fi
+
+          if ! scripts/check-interface.sh; then
+            {
+              echo "### ❌ SDK bindings out of date"
+              echo ""
+              echo "The committed SDK bindings do not match \`contracts/stream/interface.json\`."
+              echo "Regenerate them and commit the result:"
+              echo ""
+              echo '```'
+              echo "scripts/check-interface.sh --update"
+              echo '```'
+              echo ""
+              echo "See CONTRIBUTING.md for details."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::SDK bindings drifted from interface.json; see CONTRIBUTING.md"
+            exit 1
+          fi
+
+          echo "SDK bindings match interface.json."
 
       - name: Check contract interfaces and SDK bindings
         run: scripts/check-interface.sh

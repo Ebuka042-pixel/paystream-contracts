@@ -9,13 +9,23 @@
 use crate::types::TransferMuxedData;
 use soroban_sdk::{symbol_short, Address, Env};
 
-/// `["transfer", from, to]` → `amount`, or `{amount, to_muxed_id}` for muxed recipients.
+/// SEP-41 topic tuple for `transfer`: `(symbol_short!("transfer"), from, to)`.
 ///
 /// `to` is always the underlying (unmuxed) address; the muxed id, when present,
 /// is carried only in the event data so balances remain keyed by the underlying
 /// address (CAP-67 / SEP-41 muxed behavior).
+fn transfer_topics<'a>(
+    env: &'a Env,
+    from: &Address,
+    to: &Address,
+) -> (soroban_sdk::Symbol, Address, Address) {
+    let _ = env;
+    (symbol_short!("transfer"), from.clone(), to.clone())
+}
+
+/// `["transfer", from, to]` → `amount`, or `{amount, to_muxed_id}` for muxed recipients.
 pub fn transfer(env: &Env, from: &Address, to: &Address, to_muxed_id: Option<u64>, amount: i128) {
-    let topics = (symbol_short!("transfer"), from.clone(), to.clone());
+    let topics = transfer_topics(env, from, to);
     match to_muxed_id {
         Some(id) => env.events().publish(
             topics,
