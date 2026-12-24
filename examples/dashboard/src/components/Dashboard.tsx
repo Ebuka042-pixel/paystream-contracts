@@ -5,7 +5,6 @@ import { useLocale, useTranslations } from "next-intl";
 import {
   burnRate,
   ensureConnected,
-  formatAmount,
   getMinDeposit,
   getPaused,
   loadEmployeeStreams,
@@ -327,6 +326,9 @@ export default function Dashboard() {
     .filter((s) => s.status_label === "Active")
     .reduce((sum, s) => sum + s.claimable, 0n);
 
+  const selectedStream =
+    streams.find((s) => s.id.toString() === selectedStreamId) ?? null;
+
   const lowBalanceStreams = employerStreams.filter(
     (s) => s.status_label === "Active" && s.remaining < s.low_balance_threshold,
   );
@@ -532,6 +534,13 @@ export default function Dashboard() {
                 invokeBlocked={invokeBlocked}
                 estimatedFee={estimatedFeeDisplay}
               />
+              {selectedStream && (
+                <SplitBeneficiaries
+                  stream={selectedStream}
+                  busyId={busyId}
+                  onWithdraw={doWithdraw}
+                />
+              )}
               <TransactionHistory
                 streamId={selectedStreamId}
                 events={history}
@@ -813,6 +822,82 @@ function Stat({ label, value }: { label: string; value: string }) {
       <div className="label">{label}</div>
       <div className="value">{value}</div>
     </div>
+  );
+}
+
+const BPS_DENOMINATOR = 10_000n;
+
+function formatBps(bps: number | bigint): string {
+  const value = typeof bps === "bigint" ? bps : BigInt(Math.trunc(bps));
+  const whole = value / 100n;
+  const frac = (value % 100n).toString().padStart(2, "0");
+  return `${whole}.${frac}%`;
+}
+
+function SplitBeneficiaries({
+  stream,
+  busyId,
+  onWithdraw,
+}: {
+  stream: StreamRow;
+  busyId: string | null;
+  onWithdraw: (id: bigint) => void;
+}) {
+  const t = useTranslations("Dashboard");
+  const locale = useLocale();
+  const beneficiaries = stream.beneficiaries ?? [];
+  if (beneficiaries.length === 0) return null;
+
+  const totalBps = beneficiaries.reduce(
+    (sum, b) => sum + BigInt(Math.trunc(b.bps)),
+    0n,
+  );
+  const isSplit = beneficiaries.length > 1 || totalBps < BPS_DENOMINATOR;
+
+  if (!isSplit) return null;
+
+  return (
+    <section style={{ marginTop: 24 }}>
+      <h2 style={{ fontSize: 16 }}>
+        Beneficiaries · stream {stream.id.toString()}
+      </h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Beneficiary</th>
+            <th>Share</th>
+            <th>Claimable split</th>
+          </tr>
+        </thead>
+        <tbody>
+          {beneficiaries.map((b) => {
+            const bps = BigInt(Math.trunc(b.bps));
+            const share = (stream.claimable * bps) / BPS_DENOMINATOR;
+            return (
+              <tr key={b.address}>
+                <td>
+                  <code>{shortAddr(b.address)}</code>
+                </td>
+                <td>{formatBps(bps)}</td>
+                <td>{formatAmount(share, locale)}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      <p>
+        <button
+          onClick={() => onWithdraw(stream.id)}
+          disabled={
+            stream.status_label !== "Active" ||
+            stream.claimable <= 0n ||
+            busyId !== null
+          }
+        >
+          {busyId === stream.id.toString() ? t("table.busy") : t("table.withdraw")}
+        </button>
+      </p>
+    </section>
   );
 }
 

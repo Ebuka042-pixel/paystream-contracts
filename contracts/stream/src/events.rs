@@ -171,6 +171,31 @@ pub fn auto_topped_up(env: &Env, stream_id: u64, amount: i128, total_topped_up: 
     );
 }
 
+/// Emitted by `transfer_stream` when the stream's auto-topup configuration is
+/// re-keyed to the new employer (SC-75). Topics:
+/// `("v1", "at_xfr", stream_id)`; data: `(old_employer, new_employer)`.
+pub fn auto_topup_transferred(
+    env: &Env,
+    stream_id: u64,
+    old_employer: &Address,
+    new_employer: &Address,
+) {
+    env.events().publish(
+        (symbol_short!("v1"), symbol_short!("at_xfr"), stream_id),
+        (old_employer.clone(), new_employer.clone()),
+    );
+}
+
+/// Emitted by `transfer_stream` when the stream's auto-topup configuration is
+/// cleared instead of re-keyed (SC-75). Topics:
+/// `("v1", "at_clr", stream_id)`; data: the previous employer.
+pub fn auto_topup_cleared(env: &Env, stream_id: u64, old_employer: &Address) {
+    env.events().publish(
+        (symbol_short!("v1"), symbol_short!("at_clr"), stream_id),
+        old_employer.clone(),
+    );
+}
+
 /// Emitted by `withdraw` when remaining stream deposit falls below the low balance threshold.
 pub fn low_balance(env: &Env, id: u64, employer: &Address, remaining: i128, threshold: i128) {
     env.events().publish(

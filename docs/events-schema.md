@@ -21,6 +21,7 @@ Each entry lists the event, the change (added field / renamed topic / removed fi
 | `metadata_set` | Added token-contract event `["metadata_set"]` (unversioned) with data `[name, symbol, decimals]` | Additive: no existing event, topic or data field changed. Indexers and wallets may handle `metadata_set` to refresh cached token metadata; indexers that do not need it can ignore it |
 
 ### v1.2 (2026-10-11) — delegate withdrawals, schedules and immutable streams
+=======
 
 | Event | Change | Migration |
 |-------|--------|-----------|
@@ -406,9 +407,56 @@ Emitted by `set_auto_topup` (`enabled = true`) and `cancel_auto_topup` (`enabled
 
 ---
 
+### at_xfr
+
+Emitted by `transfer_stream` when the stream carries an auto-topup config and
+ownership moves to a new employer (SC-75). The auto-topup config is re-keyed to
+the new employer, so subsequent auto top-ups pull from the new employer and the
+old employer is never charged again. The config's amount, threshold and
+cumulative `total_topped_up` are preserved.
+
+**Topic**: `["v1", "at_xfr", <stream_id>]`
+
+**Data**:
+- `old_employer` (Address): The employer that owned the stream before the transfer
+- `new_employer` (Address): The employer that now owns the stream and the auto-topup config
+
+**Example**:
+```json
+{
+  "topic": ["v1", "at_xfr", 1],
+  "data": ["GABCD...", "GEFGH..."]
+}
+```
+
+---
+
+### at_clr
+
+Emitted by `transfer_stream` when the stream carries an auto-topup config that
+cannot be re-keyed to the new employer and is therefore cleared (SC-75). After
+this event the stream has no auto-topup config and no further transfers are
+pulled from the old employer.
+
+**Topic**: `["v1", "at_clr", <stream_id>]`
+
+**Data**:
+- `old_employer` (Address): The employer whose auto-topup config was cleared
+
+**Example**:
+```json
+{
+  "topic": ["v1", "at_clr", 1],
+  "data": ["GABCD..."]
+}
+```
+
+---
+
 ### at_up
 
 Emitted after a `withdraw` / `withdraw_all` when an auto top-up successfully pulls funds from the employer.
+=======
 
 **Topic**: `["v1", "at_up", <stream_id>]`
 
@@ -678,6 +726,7 @@ contract behaviour.
 ---
 
 ## Type Reference
+=======
 
 | Type | Description | Example |
 |------|-------------|---------|
@@ -797,6 +846,9 @@ on `topic[0] == "v1"` then `topic[1]`; unversioned events are matched on
 | `topup` | `topped_up` | versioned |
 | `at_set` | `auto_topup_set` | versioned |
 | `at_up` | `auto_topped_up` | versioned |
+| `at_xfr` | `auto_topup_transferred` | versioned (v1.3) |
+| `at_clr` | `auto_topup_cleared` | versioned (v1.3) |
+=======
 | `paused` | `contract_paused` | versioned |
 | `rate_upd` | `rate_updated` | versioned |
 | `cliff` | `cliff_reached` | versioned |
