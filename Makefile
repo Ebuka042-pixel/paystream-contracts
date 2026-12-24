@@ -1,6 +1,6 @@
-.PHONY: build test integration-test fmt fmt-check lint deny clean deploy-local deploy-testnet setup setup-hooks create-stream
-.PHONY: build test integration-test fmt fmt-check lint deny clean deploy-local deploy-testnet setup setup-hooks stream-status
-.PHONY: indexer api migrate check-interface check-interface-token
+.PHONY: build test integration-test fmt fmt-check lint deny clean deploy-local deploy-testnet deploy-mainnet setup setup-hooks create-stream
+.PHONY: build test integration-test fmt fmt-check lint deny clean deploy-local deploy-testnet deploy-mainnet setup setup-hooks stream-status
+.PHONY: indexer api migrate
 
 build:
 	stellar contract build
@@ -43,12 +43,17 @@ deploy-local:
 deploy-testnet:
 	@set -a; . deploy/testnet.env; set +a; ./scripts/deploy-testnet.sh
 
+# Deploy to mainnet via the dedicated, guarded mainnet script.
+# Requires deploy/mainnet.env, an admin multi-sig, and a verified WASM hash.
+# Usage: make deploy-mainnet [CONTRACT_ID=<ID>] [WASM=<path>]
 deploy-mainnet:
 	@if [ ! -f deploy/mainnet.env ]; then \
 		echo "Missing deploy/mainnet.env. Copy deploy/mainnet.env.example and fill in values."; \
 		exit 1; \
 	fi
-	@set -a; . deploy/mainnet.env; set +a; ./scripts/deploy-testnet.sh
+	@set -a; . deploy/mainnet.env; set +a; \
+	./scripts/deploy-mainnet.sh $(if $(CONTRACT_ID),--contract-id "$(CONTRACT_ID)",) $(if $(WASM),--wasm "$(WASM)",)
+	@$(MAKE) verify-deploy CONTRACT_ID="$${CONTRACT_ID:-$(CONTRACT_ID)}" NETWORK=mainnet $(if $(WASM),WASM="$(WASM)",)
 
 # Verify the deployed WASM hash matches the locally-built artifact.
 # Usage: make verify-deploy CONTRACT_ID=<ID> [WASM=target/wasm32v1-none/release/paystream_stream.wasm] [NETWORK=testnet]

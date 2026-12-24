@@ -9371,10 +9371,203 @@ fn test_set_max_deposit_non_admin_rejected() {
 }
 
 // ---------------------------------------------------------------------------
+// SC-104 (#472) – re-entrancy guard for maybe_auto_topup
+// ---------------------------------------------------------------------------
+
+/// Malicious token that attempts to re-enter `maybe_auto_topup` (and `top_up`)
+/// from inside its `transfer_from` hook. The contract must reject the nested
+/// call and leave the stream accounting untouched (no double-counting).
+#[test]
+fn test_maybe_auto_topup_reentrant_token_is_rejected_and_state_intact() {
+    use crate::storage::save_stream;
+    use soroban_sdk::{contract, contractimpl, contracttype, Address, Env};
+
+    #[contracttype]
+    enum ReentryKind {
+        AutoTopup,
+        TopUp,
+    }
+
+    #[contract]
+    struct ReentrantToken;
+
+    #[contractimpl]
+    impl ReentrantToken {
+        pub fn initialize(env: Env, admin: Address) {
+            env.storage().instance().set(&0u32, &admin);
+            env.storage().instance().set(&1u32, &1_000_000_000i128);
+        }
+
+        pub fn balance(env: Env, id: Address) -> i128 {
+            env.storage().persistent().get(&(2u32, id)).unwrap_or(0)
+        }
+
+        pub fn approve(env: Env, _from: Address, _spender: Address, _amount: i128, _exp: u32) {}
+
+        pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+            let fb: i128 = env.storage().persistent().get(&(2u32, from.clone())).unwrap_or(0);
+            let tb: i128 = env.storage().persistent().get(&(2u32, to.clone())).unwrap_or(0);
+            env.storage().persistent().set(&(2u32, from), &(fb - amount));
+            env.storage().persistent().set(&(2u32, to), &(tb + amount));
+        }
+
+        pub fn transfer_from(env: Env, _spender: Address, from: Address, to: Address, amount: i128) {
+            let fb: i128 = env.storage().persistent().get(&(2u32, from.clone())).unwrap_or(0);
+            let tb: i128 = env.storage().persistent().get(&(2u32, to.clone())).unwrap_or(0);
+            env.storage().persistent().set(&(2u32, from), &(fb - amount));
+            env.storage().persistent().set(&(2u32, to), &(tb + amount));
+
+            // Re-enter the stream contract from inside the token hook.
+            let target: Address = env.storage().instance().get(&3u32).unwrap();
+            let stream_id: u64 = env.storage().instance().get(&4u32).unwrap();
+            let employer: Address = env.storage().instance().get(&5u32).unwrap();
+            let kind: ReentryKind = env.storage().instance().get(&6u32).unwrap();
+            let client = StreamContractClient::new(&env, &target);
+            match kind {
+                ReentryKind::AutoTopup => {
+                    let _ = client.try_maybe_auto_topup(&stream_id);
+                }
+                ReentryKind::TopUp => {
+                    let _ = client.try_top_up(&employer, &stream_id, &100, &None);
+                }
+            }
+        }
+    }
+
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(StreamContract, ());
+    let client = StreamContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+
+    let token_id = env.register(ReentrantToken, ());
+    let token = ReentrantTokenClient::new(&env, &token_id);
+    token.initialize(&employer);
+    token.transfer(&employer, &employer, &1_000_000);
+
+    client.initialize(&admin);
+    client.set_min_deposit(&admin, &0, &100);
+
+    let id = client.create_stream(&employer, &employee, &token_id, &1_000, &1, &0, &None, &None);
+    assert_eq!(client.get_stream(&id).deposit, 1_000);
+
+    // Configure the token to re-enter `maybe_auto_topup` during transfer_from.
+    env.as_contract(&token_id, || {
+        env.storage().instance().set(&3u32, &contract_id);
+        env.storage().instance().set(&4u32, &id);
+        env.storage().instance().set(&5u32, &employer);
+        env.storage().instance().set(&6u32, &ReentryKind::AutoTopup);
+    });
+
+    // Arm auto top-up on the stream.
+    env.as_contract(&contract_id, || {
+        let mut stream = crate::storage::load_stream(&env, id).unwrap();
+        stream.auto_topup = Some(AutoTopupConfig {
+            threshold: 900,
+            topup_amount: 500,
+            max_topups: 10,
+            enabled: true,
+        });
+        save_stream(&env, &stream);
+    });
+
+    // Drain the stream balance below the threshold so maybe_auto_topup fires.
+    env.as_contract(&contract_id, || {
+        let mut stream = crate::storage::load_stream(&env, id).unwrap();
+        stream.withdrawn = 200;
+        save_stream(&env, &stream);
+    });
+
+    let before = client.get_stream(&id);
+    let _ = client.try_maybe_auto_topup(&id);
+    let after = client.get_stream(&id);
+
+    // The nested call must not have double-counted the top-up.
+    assert_eq!(
+        after.deposit,
+        before.deposit + 500,
+        "exactly one top-up must be applied despite re-entry"
+    );
+    assert_eq!(after.withdrawn, before.withdrawn);
+    assert!(after.withdrawn <= after.deposit);
+}
+
+// ---------------------------------------------------------------------------
+// SC-105 (#473) – invariant: withdrawn <= deposit
+// ---------------------------------------------------------------------------
+
+/// Deliberately corrupt a stream so `withdrawn > deposit`; the invariant check
+/// must fail loudly rather than silently continuing.
+#[test]
+#[should_panic]
+fn test_withdrawn_exceeds_deposit_invariant_fails_loudly() {
+    use crate::storage::save_stream;
+
 // SC-111 (#479) – update_stop_time enforces MAX_STOP_TIME_OFFSET
 // ---------------------------------------------------------------------------
 
 fn setup_stop_time_cap_stream() -> (Env, StreamContractClient<'static>, Address, u64) {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    let id = client.create_stream(&employer, &employee, &token_id, &1_000, &1, &0, &None, &None);
+
+    // Corrupt accounting: withdrawn > deposit.
+    env.as_contract(&client.address, || {
+        let mut stream = crate::storage::load_stream(&env, id).unwrap();
+        stream.withdrawn = stream.deposit + 1;
+        save_stream(&env, &stream);
+    });
+
+    // Any entrypoint that asserts the invariant must panic loudly.
+    let _ = client.withdraw(&employee, &id);
+}
+
+// ---------------------------------------------------------------------------
+// SC-106 (#474) – index consistency self-check
+// ---------------------------------------------------------------------------
+
+/// Corrupt the employer index so its length no longer matches stream_count;
+/// the consistency query must report the drift.
+#[test]
+fn test_index_consistency_reports_drift_on_corrupted_fixture() {
+    use crate::storage::save_stream;
+
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    let id = client.create_stream(&employer, &employee, &token_id, &1_000, &1, &0, &None, &None);
+
+    // Baseline: consistent.
+    let report = client.check_index_consistency();
+    assert!(report.is_consistent, "fresh state must be consistent");
+
+    // Corrupt the employer index by removing the entry.
+    env.as_contract(&client.address, || {
+        let mut stream = crate::storage::load_stream(&env, id).unwrap();
+        stream.employer = Address::generate(&env);
+        save_stream(&env, &stream);
+    });
+
+    let report = client.check_index_consistency();
+    assert!(
+        !report.is_consistent,
+        "drift between index length and stream_count must be reported"
+    );
+}
+
+fn setup_stop_time_cap_stream() -> (Env, StreamClient<'_>, Address, u64) {
     let (env, client) = setup();
     let admin = Address::generate(&env);
     let employer = Address::generate(&env);
